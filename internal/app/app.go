@@ -30,6 +30,7 @@ type Env struct {
 	TTY     bool // stdin is a terminal
 	Getenv  func(string) string
 	AURURL  string
+	TendBin string // override /usr/local/bin/tend for tests
 	Now     func() time.Time
 	Version string
 }
@@ -45,10 +46,12 @@ const usage = `usage: aurlock <command> [args]
 
 commands:
   install <pkg>...   check, prompt, build and install AUR packages
-  upgrade            the same, for every installed package with a newer
-                     AUR commit or approval
-  outdated           list installed packages with a newer AUR commit or
-                     approval; exit 1 if any, 0 if none, 2 on error
+  upgrade [flags]    upgrade installed packages with a newer AUR commit or approval
+  outdated [--json]  list installed packages with a newer AUR commit or approval;
+                     exit 1 if any (text mode), 0 if none, 2 on error
+  diff <base> <sha>  show diff (or package files for new packages) as JSON
+  advise <base> <sha> ask the configured AI reviewer for a second opinion as JSON
+  approve <base> <sha> record an approval for the fetched AUR HEAD commit
   list               approvals, and what's installed here
   forget <pkg>...    drop approvals (doesn't uninstall)
   -version           print the version
@@ -63,12 +66,14 @@ type app struct {
 	Env
 	in    *prompt.Input
 	paths paths
+	cfg   store.Config
 	rpc   *aur.Client
 	arch  string
 }
 
 type paths struct {
 	approved  string
+	config    string // optional user config (~/.config/aurlock/config)
 	local     string // packages built locally, not from the AUR
 	installed string
 	hints     string // packages whose offline build looked like a network failure
@@ -90,6 +95,7 @@ func newPaths(getenv func(string) string) (paths, error) {
 	config := filepath.Join(xdg("XDG_CONFIG_HOME", ".config"), "aurlock")
 	return paths{
 		approved:  filepath.Join(config, "approved"),
+		config:    filepath.Join(config, "config"),
 		local:     filepath.Join(config, "local"),
 		installed: filepath.Join(state, "installed"),
 		hints:     filepath.Join(state, "needs-network"),
@@ -125,6 +131,9 @@ func Run(ctx context.Context, env Env) int {
 	if a.paths, err = newPaths(env.Getenv); err != nil {
 		return a.fail(err)
 	}
+	if a.cfg, err = store.LoadConfig(a.paths.config, a.warnf); err != nil {
+		return a.fail(err)
+	}
 	a.warnConflicts()
 	code := a.dispatch(ctx, args)
 	if ctx.Err() != nil {
@@ -139,15 +148,15 @@ func (a *app) dispatch(ctx context.Context, args []string) int {
 	case "install":
 		return a.install(ctx, options{}, args[1:])
 	case "upgrade":
-		if len(args) > 1 {
-			return a.fail(errors.New("upgrade takes no arguments"))
-		}
-		return a.upgrade(ctx)
+		return a.upgradeCmd(ctx, args[1:])
 	case "outdated":
-		if len(args) > 1 {
-			return a.fail(errors.New("outdated takes no arguments"))
-		}
-		return a.outdated(ctx)
+		return a.outdatedCmd(ctx, args[1:])
+	case "diff":
+		return a.diffCmd(ctx, args[1:])
+	case "advise":
+		return a.adviseCmd(ctx, args[1:])
+	case "approve":
+		return a.approveCmd(ctx, args[1:])
 	case "list":
 		if len(args) > 1 {
 			return a.fail(errors.New("list takes no arguments"))
@@ -161,6 +170,13 @@ func (a *app) dispatch(ctx context.Context, args []string) int {
 	}
 	fmt.Fprintf(a.Stderr, "aurlock: unknown command %q\n%s", args[0], usage)
 	return exitError
+}
+
+func (a *app) msgOut(opts options) io.Writer {
+	if opts.jsonOut {
+		return a.Stderr
+	}
+	return a.Stdout
 }
 
 func (a *app) fail(err error) int {
@@ -271,13 +287,20 @@ func (a *app) pruneInstalled(ctx context.Context) error {
 
 // installedHere returns the install records of packages pacman still has.
 func (a *app) installedHere(ctx context.Context) ([]store.Installed, error) {
+	out, _, err := a.installedHereWithLive(ctx)
+	return out, err
+}
+
+// installedHereWithLive returns the install records of packages pacman still
+// has along with pacman's live installed version map (pkgname -> version).
+func (a *app) installedHereWithLive(ctx context.Context) ([]store.Installed, map[string]string, error) {
 	log, err := store.LoadInstalled(a.paths.installed)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	have, err := pacmanInstalled(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var out []store.Installed
 	for _, in := range log.List() {
@@ -285,7 +308,7 @@ func (a *app) installedHere(ctx context.Context) ([]store.Installed, error) {
 			out = append(out, in)
 		}
 	}
-	return out, nil
+	return out, have, nil
 }
 
 func short(commit string) string {
@@ -452,69 +475,4 @@ func (a *app) forget(names []string) int {
 		return a.fail(err)
 	}
 	return code
-}
-
-func (a *app) outdated(ctx context.Context) int {
-	approvals, err := store.LoadApprovals(a.paths.approved)
-	if err != nil {
-		return a.fail(err)
-	}
-	installed, err := a.installedHere(ctx)
-	if err != nil {
-		return a.fail(err)
-	}
-	var names []string
-	for _, in := range installed {
-		names = append(names, in.PkgName)
-	}
-	info, err := a.rpc.Info(ctx, names)
-	if err != nil {
-		return a.fail(err)
-	}
-	heads := map[string]string{}
-	found := false
-	for _, in := range installed {
-		head, ok := heads[in.PkgBase]
-		if !ok {
-			head, err = aur.RemoteHead(ctx, aur.RepoURL(a.AURURL, in.PkgBase))
-			if err != nil {
-				return a.fail(err)
-			}
-			heads[in.PkgBase] = head
-		}
-		if head == in.Commit {
-			continue
-		}
-		found = true
-		state := "needs review"
-		if ap, ok := approvals.Get(in.PkgBase); ok && ap.Commit == head {
-			state = "approved"
-		}
-		version := "?"
-		if p, ok := info[in.PkgName]; ok {
-			version = p.Version
-		}
-		fmt.Fprintf(a.Stdout, "%s %s -> %s (%s)\n", in.PkgName, in.Version, version, state)
-	}
-	// Untracked packages don't count: outdated means upgrade has work.
-	if untracked, err := a.untracked(ctx); err != nil {
-		a.warnf("can't list untracked packages: %v", err)
-	} else {
-		n := 0
-		for _, u := range untracked {
-			if u.aur != "" && u.aur != unknown {
-				n++
-			}
-		}
-		switch {
-		case n == 1:
-			a.warnf("1 untracked AUR package, see aurlock list")
-		case n > 1:
-			a.warnf("%d untracked AUR packages, see aurlock list", n)
-		}
-	}
-	if found {
-		return exitFail
-	}
-	return exitOK
 }

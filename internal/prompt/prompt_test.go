@@ -220,6 +220,19 @@ func TestAdvise(t *testing.T) {
 	}
 }
 
+func TestAdviseWithFallback(t *testing.T) {
+	// Ordered fallback skips failing primary and succeeds on secondary.
+	ans, used, err := AdviseWithFallback(context.Background(), "", []string{"echo quota >&2; exit 1", "echo fallback-ok"}, "prompt")
+	if err != nil || strings.TrimSpace(ans) != "fallback-ok" || used != "echo fallback-ok" {
+		t.Fatalf("fallback: ans=%q used=%q err=%v", ans, used, err)
+	}
+	// AURLOCK_AI env override takes precedence over config list.
+	ans, used, err = AdviseWithFallback(context.Background(), "echo env-wins", []string{"echo config-ignored"}, "prompt")
+	if err != nil || strings.TrimSpace(ans) != "env-wins" || used != "AURLOCK_AI" {
+		t.Fatalf("env override: ans=%q used=%q err=%v", ans, used, err)
+	}
+}
+
 func TestReadLineCancel(t *testing.T) {
 	r, w := io.Pipe()
 	defer w.Close()

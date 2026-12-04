@@ -112,7 +112,7 @@ func Ask(ctx context.Context, in *Input, out io.Writer, r Review) (Decision, err
 			if err := r.Diff(); err != nil {
 				fmt.Fprintf(out, "diff: %v\n", err)
 			}
-		case ans == "c" && r.AI != nil:
+		case (ans == "c" || ans == "a") && r.AI != nil:
 			fmt.Fprintln(out, "asking for a second opinion...")
 			answer, err := r.AI()
 			header(out, r, flags)
@@ -170,7 +170,7 @@ func FormatFlags(flags []check.Flag) string {
 func question(r Review, flagged, online bool) string {
 	var opts []string
 	if r.AI != nil {
-		opts = append(opts, "[c]laude")
+		opts = append(opts, "[a]i")
 	}
 	opts = append(opts, "[v]iew")
 	if r.Diff != nil {
@@ -198,7 +198,7 @@ func AskGrant(ctx context.Context, in *Input, out io.Writer, pkgbase, version st
 	}
 	header()
 	for {
-		fmt.Fprintf(out, "type %q to grant network for this commit, or [c]laude / [v]iew / [n]o: ", pkgbase)
+		fmt.Fprintf(out, "type %q to grant network for this commit, or [a]i / [v]iew / [n]o: ", pkgbase)
 		ans, err := in.ReadLine(ctx)
 		if err != nil {
 			fmt.Fprintln(out)
@@ -214,7 +214,7 @@ func AskGrant(ctx context.Context, in *Input, out io.Writer, pkgbase, version st
 			if err := view(); err != nil {
 				fmt.Fprintf(out, "view: %v\n", err)
 			}
-		case "c":
+		case "c", "a":
 			fmt.Fprintln(out, "asking for a second opinion...")
 			answer, err := ai()
 			header()

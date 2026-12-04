@@ -98,7 +98,7 @@ func (s *SRCINFO) Field(p Package, key string) []string {
 // Version is [epoch:]pkgver-pkgrel.
 func (s *SRCINFO) Version() string {
 	v := s.Get("pkgver") + "-" + s.Get("pkgrel")
-	if e := s.Get("epoch"); e != "" && e != "0" {
+	if e := s.Get("epoch"); e != "" && strings.TrimLeft(e, "0") != "" {
 		v = e + ":" + v
 	}
 	return v

@@ -16,7 +16,7 @@ import (
 
 // DefaultAI can only read the prompt and answer: no tools, MCP servers,
 // hooks or other customizations, and no saved session.
-var DefaultAI = []string{"claude", "-p", "--tools", "", "--safe-mode", "--strict-mcp-config", "--no-session-persistence"}
+var DefaultAI = []string{"claude", "-p", "--tools", "", "--safe-mode", "--strict-mcp-config", "--no-session-persistence", "--model", "opus"}
 
 // aiTimeout is how long the second opinion may take. A normal answer takes
 // seconds.
@@ -136,6 +136,32 @@ func Advise(ctx context.Context, custom, prompt string) (string, error) {
 		return "", fmt.Errorf("%s gave no answer", argv[0])
 	}
 	return stdout.String(), nil
+}
+
+// AdviseWithFallback runs AURLOCK_AI if set, otherwise tries configCmds in
+// order, falling back to DefaultAI when configCmds is empty. It returns the
+// answer and a short label of the command that answered.
+func AdviseWithFallback(ctx context.Context, envOverride string, configCmds []string, promptText string) (string, string, error) {
+	if strings.TrimSpace(envOverride) != "" {
+		ans, err := Advise(ctx, envOverride, promptText)
+		return ans, "AURLOCK_AI", err
+	}
+	if len(configCmds) == 0 {
+		ans, err := Advise(ctx, "", promptText)
+		return ans, "claude (opus)", err
+	}
+	var errs []string
+	for _, cmd := range configCmds {
+		ans, err := Advise(ctx, cmd, promptText)
+		if err == nil {
+			return ans, cmd, nil
+		}
+		if ctx.Err() != nil {
+			return "", cmd, err
+		}
+		errs = append(errs, err.Error())
+	}
+	return "", "", errors.New(strings.Join(errs, "; "))
 }
 
 // Page shows text in $PAGER, default less. Like Repo.Cmd, it has no

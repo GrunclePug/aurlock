@@ -143,6 +143,7 @@ func Fakes(t testing.TB, state string) string {
 var scripts = map[string]string{
 	"sudo": `#!/bin/sh
 echo "sudo $*" >> "$FAKE_STATE/log"
+while [ "$1" = "-n" ] || [ "$1" = "--" ]; do shift; done
 exec "$@"
 `,
 	"pacman": `#!/bin/sh
@@ -218,9 +219,24 @@ esac
 [ -f "$s/build-fails" ] && { cat "$s/build-fails" >&2; exit 4; }
 cd "$work" || exit 1
 [ -f PKGBUILD ] || { echo "no PKGBUILD in $work" >&2; exit 1; }
-v=$(awk -F' = ' '/^\tpkgver = /{v=$2} /^\tpkgrel = /{r=$2} END{print v "-" r}' .SRCINFO)
+base=$(awk -F' = ' '/^pkgbase = /{print $2; exit}' .SRCINFO)
+v=$(awk -F' = ' '/^\tpkgver = /{v=$2} /^\tpkgrel = /{r=$2} /^\tepoch = /{e=$2} END{if (e+0 > 0) print e ":" v "-" r; else print v "-" r}' .SRCINFO)
+base_inst=$(awk '/^pkgname = /{exit} /^\tinstall =/{sub(/^\tinstall =[ \t]*/, ""); print; exit}' .SRCINFO)
 for n in $(awk -F' = ' '/^pkgname = /{print $2}' .SRCINFO); do
-	: > "$pkgdest/$n-$v-x86_64.pkg.tar.zst"
+	stage=$(mktemp -d)
+	printf 'pkgname = %s\npkgbase = %s\npkgver = %s\n' "$n" "$base" "$v" > "$stage/.PKGINFO"
+	inst=$(awk -v target="$n" -v def="$base_inst" '
+		/^pkgname = / { sub(/^pkgname = /, ""); found=($0==target); has=0; val="" }
+		found && /^\tinstall =/ { has=1; sub(/^\tinstall =[ \t]*/, ""); val=$0 }
+		END { if (has) print val; else print def }
+	' .SRCINFO)
+	if [ -n "$inst" ] && [ -f "$inst" ]; then
+		cp "$inst" "$stage/.INSTALL"
+		bsdtar -cf "$pkgdest/$n-$v-x86_64.pkg.tar.zst" -C "$stage" .PKGINFO .INSTALL
+	else
+		bsdtar -cf "$pkgdest/$n-$v-x86_64.pkg.tar.zst" -C "$stage" .PKGINFO
+	fi
+	rm -rf "$stage"
 done
 `,
 	"claude": `#!/bin/sh

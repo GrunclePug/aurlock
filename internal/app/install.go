@@ -7,9 +7,12 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"os/exec"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/grunclepug/aurlock/internal/aur"
@@ -20,11 +23,17 @@ import (
 	"github.com/grunclepug/aurlock/internal/store"
 )
 
-// options are the pacman-style flags of -S.
+// options control install and upgrade execution modes.
 type options struct {
-	needed     bool // skip packages installed at the approved commit
-	noconfirm  bool // no prompts: approved packages only
-	removemake bool // remove make dependencies installed for the build
+	needed         bool   // skip packages installed at the approved commit
+	noconfirm      bool   // no prompts: approved packages only
+	removemake     bool   // remove make dependencies installed for the build
+	nonInteractive bool   // never prompt stdin
+	approveClean   bool   // auto-approve strict check.IsCleanBump updates
+	tendHelper     bool   // delegate root pacman ops to /usr/local/bin/tend exec-system
+	jsonOut        bool   // emit structured JSON report on stdout, chatter on stderr
+	onlyBase       string // upgrade only this pkgbase
+	pinCommit      string // require AUR HEAD == pinCommit
 }
 
 // target is one package base to review, build and install.
@@ -33,11 +42,15 @@ type target struct {
 	names []string // packages of the base to install
 	rpc   aur.Package
 
-	repo    *aur.Repo
-	head    string
-	snap    *check.Snapshot // at head
-	online  bool            // the approved build may use the network
-	current bool            // upgrade only: installed at HEAD already
+	repo              *aur.Repo
+	head              string
+	snap              *check.Snapshot // at head
+	online            bool            // the approved build may use the network
+	current           bool            // upgrade only: installed at HEAD already
+	autoApproved      bool            // approved via --approve-clean in this run
+	pendingApproval   *store.Approval // persisted only after post-build verification & install succeed
+	oldVersion        string          // prior installed or approved version
+	installedVersions []string        // recorded + live pacman versions for all packages in this base
 }
 
 func (t *target) label() string {
@@ -113,14 +126,20 @@ func (a *app) skipCurrent(ctx context.Context, names []string) ([]string, error)
 	return out, nil
 }
 
-func (a *app) upgrade(ctx context.Context) int {
-	installed, err := a.installedHere(ctx)
+func (a *app) upgrade(ctx context.Context, opts options) int {
+	installed, live, err := a.installedHereWithLive(ctx)
 	if err != nil {
 		return a.fail(err)
 	}
 	var names []string
 	for _, in := range installed {
+		if opts.onlyBase != "" && in.PkgBase != opts.onlyBase {
+			continue
+		}
 		names = append(names, in.PkgName)
+	}
+	if opts.onlyBase != "" && len(names) == 0 {
+		return a.fail(fmt.Errorf("%s: not installed by aurlock", opts.onlyBase))
 	}
 	info, err := a.rpc.Info(ctx, names)
 	if err != nil {
@@ -129,6 +148,9 @@ func (a *app) upgrade(ctx context.Context) int {
 	var targets []*target
 	byBase := map[string]*target{}
 	for _, in := range installed {
+		if opts.onlyBase != "" && in.PkgBase != opts.onlyBase {
+			continue
+		}
 		p, ok := info[in.PkgName]
 		if !ok {
 			a.warnf("%s: no longer in the AUR, skipping", in.PkgName)
@@ -140,17 +162,22 @@ func (a *app) upgrade(ctx context.Context) int {
 		}
 		if t, ok := byBase[in.PkgBase]; ok {
 			t.names = append(t.names, in.PkgName)
+			t.addInstalledVersion(in.Version, live[in.PkgName])
 			continue
 		}
-		t := &target{base: in.PkgBase, names: []string{in.PkgName}, rpc: p}
+		t := &target{base: in.PkgBase, names: []string{in.PkgName}, rpc: p, oldVersion: in.Version}
+		t.addInstalledVersion(in.Version, live[in.PkgName])
 		byBase[in.PkgBase] = t
 		targets = append(targets, t)
 	}
 	if len(targets) == 0 {
+		if opts.jsonOut {
+			return a.writeJSON(upgradeJSONReport{SchemaVersion: 1})
+		}
 		fmt.Fprintln(a.Stdout, "nothing to upgrade")
 		return exitOK
 	}
-	return a.process(ctx, options{}, targets, true)
+	return a.process(ctx, opts, targets, true)
 }
 
 // process reviews every target first, then builds and installs the
@@ -158,35 +185,73 @@ func (a *app) upgrade(ctx context.Context) int {
 func (a *app) process(ctx context.Context, opts options, targets []*target, upgrade bool) int {
 	failed := false
 	var ready []*target
+	rep := upgradeJSONReport{SchemaVersion: 1}
 	for _, t := range targets {
-		ok, err := a.review(ctx, opts, t, upgrade)
+		ok, pending, err := a.review(ctx, opts, t, upgrade)
 		if ctx.Err() != nil {
 			return exitFail
 		}
 		if err != nil {
+			if pending != nil {
+				rep.NeedsApproval = append(rep.NeedsApproval, *pending)
+			}
 			a.warnf("%s: %v", t.label(), err)
-			// Under --noconfirm a pending review is a skip, not a failure:
-			// arcus apply -y goes on with its other steps, and a new machine
-			// installs what's approved once the approvals sync.
-			if !opts.noconfirm || !errors.Is(err, errNeedsReview) {
+			// Under --noconfirm or --non-interactive a pending review is a skip,
+			// not a failure: arcus apply -y and tend go on with other packages.
+			if (!opts.noconfirm && !opts.nonInteractive) || !errors.Is(err, errNeedsReview) {
 				failed = true
+				if pending == nil {
+					rep.Failed = append(rep.Failed, upgradeFailureJSON{
+						PkgBase: t.base,
+						Names:   t.names,
+						Error:   err.Error(),
+					})
+				}
 			}
 			continue
+		}
+		if t.current {
+			rep.UpToDate = append(rep.UpToDate, t.base)
 		}
 		if ok {
 			ready = append(ready, t)
 		}
 	}
-	if upgrade && !slices.ContainsFunc(targets, func(t *target) bool { return !t.current }) {
+	if upgrade && !opts.jsonOut && !slices.ContainsFunc(targets, func(t *target) bool { return !t.current }) {
 		fmt.Fprintln(a.Stdout, "nothing to upgrade")
 	}
 	for _, t := range ready {
 		if ctx.Err() != nil {
 			return exitFail
 		}
-		if err := a.build(ctx, opts, t); err != nil && ctx.Err() == nil {
-			a.warnf("%s: %v", t.label(), err)
+		if err := a.build(ctx, opts, t); err != nil {
 			failed = true
+			if ctx.Err() == nil {
+				a.warnf("%s: %v", t.label(), err)
+				rep.Failed = append(rep.Failed, upgradeFailureJSON{
+					PkgBase: t.base,
+					Names:   t.names,
+					Commit:  t.head,
+					Error:   err.Error(),
+				})
+			}
+			continue
+		}
+		item := upgradedPkgJSON{
+			PkgBase:    t.base,
+			Names:      t.names,
+			OldVersion: t.oldVersion,
+			NewVersion: t.snap.SRCINFO.Version(),
+			Commit:     t.head,
+		}
+		rep.Upgraded = append(rep.Upgraded, item)
+		if t.autoApproved {
+			rep.AutoApproved = append(rep.AutoApproved, item)
+		}
+	}
+	if opts.jsonOut {
+		if code := a.writeJSON(rep); code != exitOK {
+			return code
 		}
 	}
 	if failed {
@@ -195,55 +260,122 @@ func (a *app) process(ctx context.Context, opts options, targets []*target, upgr
 	return exitOK
 }
 
-// errNeedsReview is a review that can't happen here: --noconfirm, or no
-// terminal.
+// errNeedsReview is a review that can't happen here: --noconfirm,
+// --non-interactive, or no terminal.
 var errNeedsReview = errors.New("needs review")
 
+type evalResult struct {
+	ap         store.Approval
+	approved   bool
+	update     bool
+	isAncestor bool
+	input      check.Input
+	flags      []check.Flag
+	notes      []string
+	cleanBump  bool
+}
+
+func (t *target) addInstalledVersion(vers ...string) {
+	for _, v := range vers {
+		if v != "" && !slices.Contains(t.installedVersions, v) {
+			t.installedVersions = append(t.installedVersions, v)
+		}
+	}
+}
+
+func (a *app) evaluateTarget(ctx context.Context, t *target, approvals *store.Approvals) (evalResult, error) {
+	ap, approved := approvals.Get(t.base)
+	in := check.Input{Arch: a.arch, Now: a.Now(), RPC: t.rpc, New: t.snap}
+	var extra []check.Flag
+	update := approved && t.repo.HasCommit(ctx, ap.Commit)
+	isAncestor := false
+	if approved && !update {
+		extra = append(extra, check.Flag{Group: check.Who, Text: "the approved commit " + short(ap.Commit) + " isn't in the AUR history: reviewing the whole package"})
+	}
+	if update {
+		if err := a.updateInput(ctx, t, ap, &in); err != nil {
+			return evalResult{}, err
+		}
+		isAncestor = t.repo.IsAncestor(ctx, ap.Commit, t.head)
+		if !isAncestor {
+			extra = append(extra, check.Flag{Group: check.Who, Text: "history rewritten: the approved commit isn't an ancestor of HEAD"})
+		}
+	}
+	result := check.Run(in)
+	flags := append(extra, result.Flags...)
+	newVer := t.snap.SRCINFO.Version()
+	clean := check.IsCleanBump(in, flags, isAncestor, ap.Online) &&
+		(t.oldVersion == "" || check.VerCmp(newVer, t.oldVersion) > 0)
+	if clean {
+		for _, v := range t.installedVersions {
+			if v != "" && check.VerCmp(newVer, v) <= 0 {
+				clean = false
+				break
+			}
+		}
+	}
+	return evalResult{
+		ap:         ap,
+		approved:   approved,
+		update:     update,
+		isAncestor: isAncestor,
+		input:      in,
+		flags:      flags,
+		notes:      result.Notes,
+		cleanBump:  clean,
+	}, nil
+}
+
 // review fetches a target and decides whether it may be built: approved
-// at HEAD already, or approved now by the owner.
-func (a *app) review(ctx context.Context, opts options, t *target, upgrade bool) (bool, error) {
+// at HEAD already, auto-approved via strict --approve-clean, or approved
+// interactively by the owner.
+func (a *app) review(ctx context.Context, opts options, t *target, upgrade bool) (bool, *pendingApprovalJSON, error) {
 	var err error
 	t.repo, err = aur.Sync(ctx, filepath.Join(a.paths.cache, "repos", t.base+".git"), aur.RepoURL(a.AURURL, t.base))
 	if err != nil {
-		return false, err
+		return false, nil, err
 	}
 	if t.head, err = t.repo.Head(ctx); err != nil {
-		return false, err
+		return false, nil, err
+	}
+	if opts.pinCommit != "" && t.head != opts.pinCommit {
+		return false, nil, fmt.Errorf("AUR HEAD %s does not match pinned commit %s", short(t.head), short(opts.pinCommit))
 	}
 	if upgrade {
 		current, err := a.allInstalledAt(t)
 		if err != nil {
-			return false, err
+			return false, nil, err
 		}
 		if current {
 			t.current = true
-			return false, nil
+			return false, nil, nil
 		}
 	}
 	if t.snap, err = snapshot(ctx, t.repo, t.head); err != nil {
-		return false, err
+		return false, nil, err
 	}
 	for _, n := range t.names {
 		if _, ok := t.snap.SRCINFO.Package(n); !ok {
-			return false, fmt.Errorf("package base %s doesn't build %s", t.base, n)
+			return false, nil, fmt.Errorf("package base %s doesn't build %s", t.base, n)
 		}
 	}
 	if err := a.checkDeps(ctx, t.snap.SRCINFO); err != nil {
-		return false, err
+		return false, nil, err
 	}
 
 	approvals, err := store.LoadApprovals(a.paths.approved)
 	if err != nil {
-		return false, err
+		return false, nil, err
 	}
 	ap, approved := approvals.Get(t.base)
 	version := t.snap.SRCINFO.Version()
 	hint, hintLog := a.readHint(t.base)
+	out := a.msgOut(opts)
 
 	if approved && ap.Commit == t.head {
 		t.online = ap.Online
-		fmt.Fprintf(a.Stdout, ":: %s %s is approved\n", t.base, version)
-		if !ap.Online && hint == t.head && a.TTY && !opts.noconfirm {
+		fmt.Fprintf(out, ":: %s %s is approved\n", t.base, version)
+		if !ap.Online && hint == t.head && a.TTY && !opts.noconfirm && !opts.nonInteractive {
 			text := grantText(t.snap, hintLog)
 			view := func() error { return prompt.Page(a.Getenv("PAGER"), text, a.Stdout, a.Stderr) }
 			ai := prompt.AIInput{
@@ -254,86 +386,97 @@ func (a *app) review(ctx context.Context, opts options, t *target, upgrade bool)
 				ai.FirstSubmitted = time.Unix(t.rpc.FirstSubmitted, 0)
 			}
 			advise := func() (string, error) {
-				return prompt.Advise(ctx, a.Getenv("AURLOCK_AI"), prompt.AIPrompt(ai, a.Now()))
+				ans, _, err := prompt.AdviseWithFallback(ctx, a.Getenv("AURLOCK_AI"), a.cfg.AICmds, prompt.AIPrompt(ai, a.Now()))
+				return ans, err
 			}
 			grant, err := prompt.AskGrant(ctx, a.in, a.Stdout, t.base, version, view, advise)
 			if err != nil {
-				return false, err
+				return false, nil, err
 			}
 			if grant {
 				ap.Online = true
 				if err := a.saveApproval(ap); err != nil {
-					return false, err
+					return false, nil, err
 				}
 				t.online = true
 			}
 		}
-		return true, nil
+		return true, nil, nil
 	}
 
-	in := check.Input{Arch: a.arch, Now: a.Now(), RPC: t.rpc, New: t.snap}
-	var extra []check.Flag
-	update := approved && t.repo.HasCommit(ctx, ap.Commit)
-	if approved && !update {
-		extra = append(extra, check.Flag{Group: check.Who, Text: "the approved commit " + short(ap.Commit) + " isn't in the AUR history: reviewing the whole package"})
+	ev, err := a.evaluateTarget(ctx, t, approvals)
+	if err != nil {
+		return false, nil, err
 	}
-	if update {
-		if err := a.updateInput(ctx, t, ap, &in); err != nil {
-			return false, err
-		}
-		if !t.repo.IsAncestor(ctx, ap.Commit, t.head) {
-			extra = append(extra, check.Flag{Group: check.Who, Text: "history rewritten: the approved commit isn't an ancestor of HEAD"})
-		}
-	}
-	result := check.Run(in)
-	flags := append(extra, result.Flags...)
 
-	if opts.noconfirm {
-		return false, fmt.Errorf("%w: run aurlock install %s", errNeedsReview, t.label())
+	if opts.nonInteractive && opts.approveClean && ev.cleanBump {
+		maintainer := t.rpc.Maintainer
+		if maintainer == "" {
+			maintainer = "-"
+		}
+		// Defer persisting the approval until build() finishes post-build
+		// .INSTALL verification and install, so a rejected auto-approved build
+		// can never poison the approvals file for a subsequent run.
+		t.pendingApproval = &store.Approval{
+			PkgBase: t.base, Commit: t.head, Version: version, Maintainer: maintainer,
+			Date: a.Now().Format(time.DateOnly), Online: false,
+		}
+		t.online = false
+		t.autoApproved = true
+		fmt.Fprintf(out, ":: %s %s auto-approved (clean bump)\n", t.base, version)
+		return true, nil, nil
+	}
+
+	if opts.noconfirm || opts.nonInteractive {
+		oldVer := t.oldVersion
+		if ev.update && ev.ap.Version != "" {
+			oldVer = ev.ap.Version
+		}
+		pend := &pendingApprovalJSON{
+			PkgBase:    t.base,
+			Names:      t.names,
+			OldVersion: oldVer,
+			NewVersion: version,
+			Commit:     t.head,
+			Maintainer: t.rpc.Maintainer,
+			Flags:      flagsToJSON(ev.flags),
+			Notes:      ev.notes,
+			CleanBump:  ev.cleanBump,
+		}
+		return false, pend, fmt.Errorf("%w: run aurlock install %s", errNeedsReview, t.label())
 	}
 	if !a.TTY {
-		return false, fmt.Errorf("%w, but stdin isn't a terminal: run aurlock install %s in one", errNeedsReview, t.label())
+		return false, nil, fmt.Errorf("%w, but stdin isn't a terminal: run aurlock install %s in one", errNeedsReview, t.label())
 	}
 
 	r := prompt.Review{
 		PkgBase:    t.base,
 		NewVersion: version,
-		Flags:      flags,
-		Notes:      result.Notes,
-		OfferGrant: (approved && ap.Online) || hint != "",
+		Flags:      ev.flags,
+		Notes:      ev.notes,
+		OfferGrant: (ev.approved && ev.ap.Online) || hint != "",
 		View:       a.viewer(ctx, t),
 	}
-	ai := prompt.AIInput{
-		PkgName: t.label(), PkgBase: t.base, NewVersion: version,
-		Maintainer: t.rpc.Maintainer, Flags: flags,
+	ai, err := a.buildAIInput(ctx, t, ev)
+	if err != nil {
+		return false, nil, err
 	}
-	if t.rpc.FirstSubmitted > 0 {
-		ai.FirstSubmitted = time.Unix(t.rpc.FirstSubmitted, 0)
-	}
-	if update {
-		r.OldVersion = ap.Version
+	if ev.update {
+		r.OldVersion = ev.ap.Version
 		r.Diff = func() error {
-			cmd := t.repo.Cmd("diff", ap.Commit+".."+t.head)
+			cmd := t.repo.Cmd("diff", ev.ap.Commit+".."+t.head)
 			cmd.Stdin, cmd.Stdout, cmd.Stderr = a.Stdin, a.Stdout, a.Stderr
 			return cmd.Run()
 		}
-		ai.OldVersion, ai.OldMaintainer = ap.Version, ap.Maintainer
-		diff, err := t.repo.DiffText(ctx, ap.Commit, t.head)
-		if err != nil {
-			return false, err
-		}
-		ai.Content = "The diff since the approved commit:\n\n" + diff + "\nThe package's files at the new commit:\n\n" + reviewText(t.snap)
-	} else {
-		ai.Content = reviewText(t.snap)
 	}
 	r.AI = func() (string, error) {
-		ai.Flags = flags
-		return prompt.Advise(ctx, a.Getenv("AURLOCK_AI"), prompt.AIPrompt(ai, a.Now()))
+		ans, _, err := prompt.AdviseWithFallback(ctx, a.Getenv("AURLOCK_AI"), a.cfg.AICmds, prompt.AIPrompt(ai, a.Now()))
+		return ans, err
 	}
 
 	d, err := prompt.Ask(ctx, a.in, a.Stdout, r)
 	if err != nil || !d.Approve {
-		return false, err
+		return false, nil, err
 	}
 	maintainer := t.rpc.Maintainer
 	if maintainer == "" {
@@ -344,10 +487,32 @@ func (a *app) review(ctx context.Context, opts options, t *target, upgrade bool)
 		Date: a.Now().Format(time.DateOnly), Online: d.Online,
 	})
 	if err != nil {
-		return false, err
+		return false, nil, err
 	}
 	t.online = d.Online
-	return true, nil
+	return true, nil, nil
+}
+
+func (a *app) buildAIInput(ctx context.Context, t *target, ev evalResult) (prompt.AIInput, error) {
+	version := t.snap.SRCINFO.Version()
+	ai := prompt.AIInput{
+		PkgName: t.label(), PkgBase: t.base, NewVersion: version,
+		Maintainer: t.rpc.Maintainer, Flags: ev.flags,
+	}
+	if t.rpc.FirstSubmitted > 0 {
+		ai.FirstSubmitted = time.Unix(t.rpc.FirstSubmitted, 0)
+	}
+	if ev.update {
+		ai.OldVersion, ai.OldMaintainer = ev.ap.Version, ev.ap.Maintainer
+		diff, err := t.repo.DiffText(ctx, ev.ap.Commit, t.head)
+		if err != nil {
+			return prompt.AIInput{}, err
+		}
+		ai.Content = "The diff since the approved commit:\n\n" + diff + "\nThe package's files at the new commit:\n\n" + reviewText(t.snap)
+	} else {
+		ai.Content = reviewText(t.snap)
+	}
+	return ai, nil
 }
 
 // allInstalledAt reports whether every package of a target is installed
@@ -449,11 +614,15 @@ func snapshot(ctx context.Context, repo *aur.Repo, commit string) (*check.Snapsh
 // maxShown is the largest file reviewText shows in full.
 const maxShown = 64 << 10
 
-// reviewText is what a review reads, for the pager and the second opinion:
-// the PKGBUILD, the install scripts, then the package's other text files,
-// such as wrapper scripts it installs. Binary and large files are named
-// only. .SRCINFO is left out: it repeats the PKGBUILD.
+// reviewText is what a review reads, for the pager and the second opinion.
 func reviewText(s *check.Snapshot) string {
+	text, _ := reviewTextInfo(s)
+	return text
+}
+
+// reviewTextInfo returns the review text and whether any file was omitted
+// because it is binary or exceeds maxShown.
+func reviewTextInfo(s *check.Snapshot) (string, bool) {
 	first := append([]string{"PKGBUILD"}, s.SRCINFO.Install()...)
 	var rest []string
 	for _, f := range slices.Sorted(maps.Keys(s.Files)) {
@@ -462,6 +631,12 @@ func reviewText(s *check.Snapshot) string {
 		}
 	}
 	var b strings.Builder
+	omitted := false
+	if si, ok := s.Files[".SRCINFO"]; ok {
+		if len(si) > maxShown || bytes.IndexByte(si, 0) >= 0 {
+			omitted = true
+		}
+	}
 	for _, f := range append(first, rest...) {
 		data, ok := s.Files[f]
 		if !ok {
@@ -471,6 +646,7 @@ func reviewText(s *check.Snapshot) string {
 			b.WriteString("\n")
 		}
 		if len(data) > maxShown || bytes.IndexByte(data, 0) >= 0 {
+			omitted = true
 			fmt.Fprintf(&b, "==> %s <==\n(%d bytes, binary or too large to show)\n", f, len(data))
 			continue
 		}
@@ -479,7 +655,7 @@ func reviewText(s *check.Snapshot) string {
 			b.WriteString("\n")
 		}
 	}
-	return b.String()
+	return b.String(), omitted
 }
 
 // grantText is what the grant prompt's [v] and [c] show: the failed
@@ -575,9 +751,16 @@ func (a *app) writeHint(base, commit, log string) error {
 }
 
 func (a *app) build(ctx context.Context, opts options, t *target) (err error) {
+	unlock, err := acquireBuildLock(a.paths.cache, t.base)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	info := t.snap.SRCINFO
 	version := info.Version()
-	fmt.Fprintf(a.Stdout, ":: building %s %s\n", t.base, version)
+	out := a.msgOut(opts)
+	fmt.Fprintf(out, ":: building %s %s\n", t.base, version)
 	dirs := build.Dirs{
 		Work:    filepath.Join(a.paths.cache, "build", t.base),
 		SrcDest: filepath.Join(a.paths.cache, "src", t.base),
@@ -609,18 +792,13 @@ func (a *app) build(ctx context.Context, opts options, t *target) (err error) {
 		}
 	}
 
-	pacmanFlags := []string{}
-	if opts.noconfirm {
-		pacmanFlags = append(pacmanFlags, "--noconfirm")
-	}
 	runDeps, makeDeps := a.buildDepends(info)
 	missing, err := pacmanMissing(ctx, runDeps)
 	if err != nil {
 		return err
 	}
 	if len(missing) > 0 {
-		args := append([]string{"-S", "--needed", "--asdeps"}, pacmanFlags...)
-		if err := a.sudoPacman(ctx, append(append(args, "--"), missing...)...); err != nil {
+		if err := a.installRepoDeps(ctx, opts, missing); err != nil {
 			return err
 		}
 	}
@@ -632,8 +810,7 @@ func (a *app) build(ctx context.Context, opts options, t *target) (err error) {
 		if err != nil {
 			return err
 		}
-		args := append([]string{"-S", "--needed", "--asdeps"}, pacmanFlags...)
-		if err := a.sudoPacman(ctx, append(append(args, "--"), missing...)...); err != nil {
+		if err := a.installRepoDeps(ctx, opts, missing); err != nil {
 			return err
 		}
 		after, err := pacmanInstalled(ctx)
@@ -648,15 +825,14 @@ func (a *app) build(ctx context.Context, opts options, t *target) (err error) {
 		}
 		if opts.removemake && len(added) > 0 {
 			defer func() {
-				args := append([]string{"-Rns"}, pacmanFlags...)
-				if rerr := a.sudoPacman(ctx, append(append(args, "--"), added...)...); rerr != nil && err == nil {
+				if rerr := a.removeMakeDeps(ctx, opts, added); rerr != nil && err == nil {
 					err = rerr
 				}
 			}()
 		}
 	}
 
-	cfg := build.Config{Dirs: dirs, Online: t.online, Getenv: a.Getenv, Stdout: a.Stdout, Stderr: a.Stderr}
+	cfg := build.Config{Dirs: dirs, Online: t.online, Getenv: a.Getenv, Stdout: out, Stderr: a.Stderr}
 	if err := build.Fetch(ctx, cfg); err != nil {
 		return err
 	}
@@ -682,9 +858,18 @@ func (a *app) build(ctx context.Context, opts options, t *target) (err error) {
 		}
 		files = append(files, f)
 	}
-	args := append([]string{"-U"}, pacmanFlags...)
-	if err := a.sudoPacman(ctx, append(append(args, "--"), files...)...); err != nil {
+	requireExactVer := t.autoApproved || !check.HasPkgverFunc(t.snap.Files["PKGBUILD"])
+	if err := verifyBuiltPackages(ctx, t.base, t.names, files, t.snap, requireExactVer); err != nil {
 		return err
+	}
+	if err := a.installBuiltAUR(ctx, opts, t.base, files); err != nil {
+		return err
+	}
+	if t.pendingApproval != nil {
+		if err := a.saveApproval(*t.pendingApproval); err != nil {
+			return err
+		}
+		t.pendingApproval = nil
 	}
 
 	log, err := store.LoadInstalled(a.paths.installed)
@@ -700,4 +885,263 @@ func (a *app) build(ctx context.Context, opts options, t *target) (err error) {
 	}
 	os.Remove(filepath.Join(a.paths.hints, t.base))
 	return nil
+}
+
+func acquireBuildLock(cacheDir, base string) (func(), error) {
+	lockDir := filepath.Join(cacheDir, "locks")
+	if err := os.MkdirAll(lockDir, 0o700); err != nil {
+		return nil, err
+	}
+	lockPath := filepath.Join(lockDir, base+".lock")
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		f.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+			return nil, fmt.Errorf("another aurlock build of %s is already running", base)
+		}
+		return nil, fmt.Errorf("lock %s: %w", base, err)
+	}
+	return func() {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		_ = f.Close()
+	}, nil
+}
+
+// verifyBuiltPackages inspects every built .pkg.tar.* archive before pacman -U
+// and verifies:
+//  1. Each archive is a regular file (never a symlink) containing exactly one
+//     regular canonical .PKGINFO whose pkgname (and pkgbase if present) matches
+//     the expected split package rather than trusting only the filename, and
+//     whose pkgver matches .SRCINFO when requireExactVer is true (always for
+//     auto-approved and static builds; relaxed for manual pkgver() VCS builds).
+//  2. Its canonical .INSTALL entry (which pacman runs as root) matches the
+//     exact approved script bytes declared in .SRCINFO for that verified
+//     pkgname (or is absent when .SRCINFO declares no install script).
+//
+// Running this unconditionally on every build covers initial auto-approvals,
+// reused or synced auto-approvals on other machines, and manual builds alike.
+func verifyBuiltPackages(ctx context.Context, base string, names, files []string, snap *check.Snapshot, requireExactVer bool) error {
+	if snap == nil || snap.SRCINFO == nil {
+		return errors.New("missing snapshot for built package verification")
+	}
+	if len(files) != len(names) {
+		return fmt.Errorf("verify built packages: file count %d != package count %d", len(files), len(names))
+	}
+	if rawSI, ok := snap.Files[".SRCINFO"]; ok {
+		if err := validateSRCINFOInstallDecls(rawSI); err != nil {
+			return err
+		}
+	}
+	if len(snap.SRCINFO.Base["install"]) > 1 {
+		return fmt.Errorf("built package %s: multiple base install entries in .SRCINFO", base)
+	}
+	for _, p := range snap.SRCINFO.Packages {
+		if len(p.Fields["install"]) > 1 {
+			return fmt.Errorf("built package %s: multiple install entries in .SRCINFO", p.Name)
+		}
+	}
+	expectedForPkg := func(pkgName string) (string, bool) {
+		for _, p := range snap.SRCINFO.Packages {
+			if p.Name == pkgName {
+				if vals, has := p.Fields["install"]; has {
+					if len(vals) == 1 && vals[0] != "" {
+						return vals[0], true
+					}
+					return "", false
+				}
+				break
+			}
+		}
+		if vals := snap.SRCINFO.Base["install"]; len(vals) == 1 && vals[0] != "" {
+			return vals[0], true
+		}
+		return "", false
+	}
+
+	checkRegularArchiveEntry := func(pkgPath, pkgName, entry, label string) error {
+		metaCmd := exec.CommandContext(ctx, "bsdtar", "-tvf", pkgPath, "--", entry)
+		metaOut, err := metaCmd.Output()
+		if err != nil {
+			return fmt.Errorf("verify %s in %s: bsdtar -tvf failed: %w", label, pkgName, err)
+		}
+		metaLines := strings.Split(strings.TrimSpace(string(metaOut)), "\n")
+		if len(metaLines) != 1 || !strings.HasPrefix(metaLines[0], "-") {
+			return fmt.Errorf("built package %s %s is not a regular file", pkgName, label)
+		}
+		return nil
+	}
+
+	for i, pkgPath := range files {
+		wantPkg := names[i]
+		fi, err := os.Lstat(pkgPath)
+		if err != nil {
+			return fmt.Errorf("verify built package %s: %w", wantPkg, err)
+		}
+		if !fi.Mode().IsRegular() {
+			return fmt.Errorf("verify built package %s: archive is not a regular file", wantPkg)
+		}
+		listCmd := exec.CommandContext(ctx, "bsdtar", "-tf", pkgPath)
+		listOut, err := listCmd.Output()
+		if err != nil {
+			return fmt.Errorf("verify built package %s: bsdtar -tf failed: %w", wantPkg, err)
+		}
+		var pkginfoEntry, installEntry string
+		pkginfoCount, installCount := 0, 0
+		for _, raw := range strings.Split(string(listOut), "\n") {
+			entry := strings.TrimRight(raw, "\r")
+			if entry == "" {
+				continue
+			}
+			norm := path.Clean(strings.TrimPrefix(entry, "/"))
+			switch {
+			case entry == ".PKGINFO":
+				pkginfoEntry = entry
+				pkginfoCount++
+			case norm == ".PKGINFO":
+				return fmt.Errorf("built package %s has non-canonical .PKGINFO entry %q", wantPkg, entry)
+			case entry == ".INSTALL":
+				installEntry = entry
+				installCount++
+			case norm == ".INSTALL":
+				return fmt.Errorf("built package %s has non-canonical .INSTALL entry %q", wantPkg, entry)
+			}
+		}
+		if pkginfoCount == 0 {
+			return fmt.Errorf("built package %s missing .PKGINFO", wantPkg)
+		}
+		if pkginfoCount > 1 {
+			return fmt.Errorf("built package %s has duplicate .PKGINFO archive entries", wantPkg)
+		}
+		if err := checkRegularArchiveEntry(pkgPath, wantPkg, pkginfoEntry, ".PKGINFO"); err != nil {
+			return err
+		}
+		pkginfoBytes, err := exec.CommandContext(ctx, "bsdtar", "-xOf", pkgPath, "--", pkginfoEntry).Output()
+		if err != nil {
+			return fmt.Errorf("verify .PKGINFO in %s: bsdtar extract failed: %w", wantPkg, err)
+		}
+		gotPkgName, gotPkgBase, hasBase, gotPkgVer, err := parsePKGINFOMeta(string(pkginfoBytes))
+		if err != nil {
+			return fmt.Errorf("verify .PKGINFO in %s: %w", wantPkg, err)
+		}
+		if gotPkgName != wantPkg {
+			return fmt.Errorf("built package %s has .PKGINFO pkgname %q (want %q)", filepath.Base(pkgPath), gotPkgName, wantPkg)
+		}
+		if base != "" && hasBase && gotPkgBase != base {
+			return fmt.Errorf("built package %s has .PKGINFO pkgbase %q (want %q)", wantPkg, gotPkgBase, base)
+		}
+		if requireExactVer {
+			if wantVer := snap.SRCINFO.Version(); wantVer != "" && gotPkgVer != wantVer {
+				return fmt.Errorf("built package %s has .PKGINFO pkgver %q (want %q)", wantPkg, gotPkgVer, wantVer)
+			}
+		}
+
+		if installCount > 1 {
+			return fmt.Errorf("verify .INSTALL in %s: duplicate .INSTALL archive entries", gotPkgName)
+		}
+		wantName, wantInstall := expectedForPkg(gotPkgName)
+		if !wantInstall {
+			if installCount > 0 {
+				return fmt.Errorf("built package %s unexpectedly contains .INSTALL script", gotPkgName)
+			}
+			continue
+		}
+		if strings.HasPrefix(wantName, "/") {
+			return fmt.Errorf("built package %s: invalid absolute install script path %q", gotPkgName, wantName)
+		}
+		wantKey := path.Clean(strings.TrimPrefix(wantName, "./"))
+		if wantKey == "." || wantKey == ".." || strings.HasPrefix(wantKey, "../") {
+			return fmt.Errorf("built package %s: invalid install script path %q", gotPkgName, wantName)
+		}
+		wantBytes, ok := snap.Files[wantKey]
+		if !ok {
+			return fmt.Errorf("built package %s: approved install script %q missing from snapshot", gotPkgName, wantName)
+		}
+		if installCount == 0 {
+			return fmt.Errorf("built package %s missing expected .INSTALL script %q", gotPkgName, wantName)
+		}
+		if err := checkRegularArchiveEntry(pkgPath, gotPkgName, installEntry, ".INSTALL"); err != nil {
+			return err
+		}
+		extCmd := exec.CommandContext(ctx, "bsdtar", "-xOf", pkgPath, "--", installEntry)
+		gotBytes, err := extCmd.Output()
+		if err != nil {
+			return fmt.Errorf("verify .INSTALL in %s: bsdtar extract failed: %w", gotPkgName, err)
+		}
+		if !bytes.Equal(gotBytes, wantBytes) {
+			return fmt.Errorf("built package %s .INSTALL bytes differ from approved %q", gotPkgName, wantName)
+		}
+	}
+	return nil
+}
+
+func validateSRCINFOInstallDecls(raw []byte) error {
+	section := "pkgbase"
+	counts := map[string]int{}
+	for _, r := range strings.Split(string(raw), "\n") {
+		line := strings.TrimSpace(strings.TrimRight(r, "\r"))
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		key, val := strings.TrimSpace(k), strings.TrimSpace(v)
+		switch key {
+		case "pkgbase":
+			section = "pkgbase:" + val
+		case "pkgname":
+			section = "pkgname:" + val
+		case "install":
+			counts[section]++
+			if counts[section] > 1 {
+				return fmt.Errorf(".SRCINFO %s declares install more than once", section)
+			}
+		}
+	}
+	return nil
+}
+
+func parsePKGINFOMeta(text string) (pkgName, pkgBase string, hasBase bool, pkgVer string, err error) {
+	nameCount, baseCount, verCount := 0, 0, 0
+	for _, raw := range strings.Split(text, "\n") {
+		line := strings.TrimSpace(strings.TrimRight(raw, "\r"))
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		key := strings.TrimSpace(k)
+		val := strings.TrimSpace(v)
+		switch key {
+		case "pkgname":
+			nameCount++
+			pkgName = val
+		case "pkgbase":
+			baseCount++
+			hasBase = true
+			pkgBase = val
+		case "pkgver":
+			verCount++
+			pkgVer = val
+		}
+	}
+	if nameCount != 1 || pkgName == "" {
+		return "", "", false, "", fmt.Errorf("expected exactly one non-empty pkgname (got %d)", nameCount)
+	}
+	if baseCount > 1 {
+		return "", "", false, "", fmt.Errorf("duplicate pkgbase entries (%d)", baseCount)
+	}
+	if hasBase && pkgBase == "" {
+		return "", "", false, "", errors.New("empty pkgbase entry")
+	}
+	if verCount != 1 || pkgVer == "" {
+		return "", "", false, "", fmt.Errorf("expected exactly one non-empty pkgver (got %d)", verCount)
+	}
+	return pkgName, pkgBase, hasBase, pkgVer, nil
 }

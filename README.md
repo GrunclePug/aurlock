@@ -1,6 +1,6 @@
 # aurlock
 
-A minimal AUR helper that never installs an AUR package at a commit you haven't approved.
+A minimal AUR helper that pins AUR packages to approved commits, requiring review unless you explicitly opt in to strict unattended clean-bump auto-approval.
 
 ## Overview
 
@@ -13,7 +13,7 @@ AUR packages get taken over, and the next update quietly changes what the PKGBUI
 * **Red flags**: fixed rules over the PKGBUILD text, `.SRCINFO`, git history and AUR metadata. Any flag means approving takes typing the package name.
 * **Nothing runs before approval**: until a commit is approved, aurlock reads `.SRCINFO` and the raw PKGBUILD text only. It never sources the PKGBUILD or runs makepkg.
 * **Sandboxed builds**: makepkg runs in bubblewrap with the system read-only and `$HOME` hidden. Sources download in one step, and the build itself runs offline unless you grant it network.
-* **Second opinion**: `[c]` asks Claude Code, without tools, to explain the flags. It's advice only and never approves.
+* **Second opinion**: `[a]` asks the configured AI reviewer (Claude Code by default), without tools, to explain the flags. It's advice only and never approves.
 * **arcus compatible**: handles the yay-style calls arcus makes, so it can replace yay.
 * **Pure Go**: standard library only, built with `CGO_ENABLED=0` into one static binary.
 
@@ -47,8 +47,11 @@ aurlock -version
 | Command | What it does |
 |---------|--------------|
 | `install <pkg>...` | Looks the packages up, fetches their git repositories, checks them, prompts, builds and installs. |
-| `upgrade` | Like `install`, for every package aurlock installed here whose AUR commit or approval moved on. |
-| `outdated` | Lists installed packages whose AUR commit differs from the installed one, and whether that commit is approved yet. Exit 1 if any, 0 if none, 2 on error. Untracked AUR packages are mentioned on stderr but don't count. |
+| `upgrade [--non-interactive] [--approve-clean] [--tend-helper] [--only <base>] [--commit <sha>] [--json]` | Like `install`, for every package aurlock installed here whose AUR commit or approval moved on. `--non-interactive` skips unapproved updates without prompting; `--approve-clean` (only with `--non-interactive`) auto-approves strict offline ancestor version bumps; `--tend-helper` delegates root pacman calls to `/usr/local/bin/tend exec-system`; `--only` / `--commit` restrict to one base and exact HEAD SHA. |
+| `outdated [--json]` | Lists installed packages whose AUR commit differs from the installed one, and whether that commit is approved yet. Exit 1 if any (text mode), 0 if none, 2 on error. `--json` emits flags and strict `clean_bump` status for each outdated base. |
+| `diff <base> <sha> [--json]` | Prints the diff since the approved commit (or package text files for new packages), with `truncated` set if capped or if binary/oversized files are omitted. |
+| `advise <base> <sha> [--json]` | Runs the configured AI second opinion non-interactively and prints the verdict. |
+| `approve <base> <sha> [--network] [--json]` | Verifies the fetched AUR HEAD equals `<sha>` and writes the approval record atomically. |
 | `list` | Prints the approvals, the packages installed here, and foreign packages aurlock didn't install, with their AUR version if the AUR has them. Packages named in `~/.config/aurlock/local` show as local builds instead. |
 | `forget <pkg>...` | Drops approvals, by package base or package name. The packages stay installed. |
 
@@ -56,7 +59,7 @@ A clean update:
 
 ```
 solidcraft-bin 0.25.1-1 → 0.26.0-1   no flags
-approve and install? [y/N/c/v/d]
+approve and install? [y/N/a/v/d]
 ```
 
 A flagged one:
@@ -65,7 +68,7 @@ A flagged one:
 solidcraft-bin 0.25.1-1 → 0.26.0-1   2 flags
   ! where: new source host example.org (PKGBUILD:14)
   ! what:  curl in build() (PKGBUILD:31)
-type "solidcraft-bin" to approve, or [c]laude / [v]iew / [d]iff / [n]o:
+type "solidcraft-bin" to approve, or [a]i / [v]iew / [d]iff / [n]o:
 ```
 
 | Key | Action |
@@ -74,7 +77,7 @@ type "solidcraft-bin" to approve, or [c]laude / [v]iew / [d]iff / [n]o:
 | the package name | Approve and install a flagged package. |
 | `v` | Show the PKGBUILD, the install scripts and the package's other text files (such as wrapper scripts it installs) in `$PAGER`. |
 | `d` | Show `git diff` since the approved commit, through git's pager. Updates only. |
-| `c` | Ask Claude Code for a second opinion, then return to the prompt. |
+| `a` / `c` | Ask the configured AI reviewer for a second opinion, then return to the prompt. |
 | `g` | Grant the build network access. This is a flag, so it then takes the name typed. Offered when the package had a grant before or its last offline build failed on the network. |
 | `n`, Enter, anything else | Skip the package. |
 
@@ -103,7 +106,7 @@ Day to day:
 | See what's waiting | `aurlock outdated` |
 | Install a new AUR package | `aurlock install <pkg>` |
 | Remove one | `aurlock -Rns <pkg>` (runs `sudo pacman` and drops it from the install log) |
-| Inspect before approving | `v`, `d` or `c` at the prompt |
+| Inspect before approving | `v`, `d` or `a` at the prompt |
 | Review a package from scratch | `aurlock forget <pkg> && aurlock install <pkg>` |
 | Let a build use the network | After a failed offline build, `aurlock install <pkg>` and type its name at the grant prompt |
 | Install what another machine approved | `aurlock upgrade`, or `aurlock install <pkg>` if it's new here: no prompt |
@@ -113,7 +116,7 @@ Day to day:
 
 | Variable | Flag | Default | Description |
 |----------|------|---------|-------------|
-| `XDG_CONFIG_HOME` | | `~/.config` | Holds `aurlock/approved` and `aurlock/local`. |
+| `XDG_CONFIG_HOME` | | `~/.config` | Holds `aurlock/approved`, `aurlock/local`, and optional `aurlock/config`. |
 | `XDG_STATE_HOME` | | `~/.local/state` | Holds `aurlock/installed` and network hints. |
 | `XDG_CACHE_HOME` | | `~/.cache` | Holds `aurlock/`: git mirrors, builds, sources, packages and the keyring. |
 | `PAGER` | | `less` | Pager for `[v]`. |
@@ -123,6 +126,11 @@ Day to day:
 | | `--noconfirm` | off | With `-S`: install approved packages without prompts, and skip any package that needs review with a message. Skips don't change the exit code; real failures do. It never approves anything. |
 | | `--needed` | off | With `-S`: skip packages installed at the approved commit. |
 | | `--removemake` | off | With `-S`: remove the make dependencies installed for the build. |
+| | `--non-interactive` | off | With `upgrade`: never prompt stdin; skip unapproved packages into the report without failing. |
+| | `--approve-clean` | off | With `upgrade --non-interactive`: auto-approve strict offline ancestor version bumps (same maintainer, zero red flags, strictly newer version under `vercmp`, only `PKGBUILD`/`.SRCINFO` literal version/checksum changes, locked source origins, byte-identical function tail). Assumes the previously approved commit was not already hostile. |
+| | `--tend-helper` | off | With `upgrade`: delegate root pacman operations to `/usr/local/bin/tend exec-system`. |
+| | `--only <base>` / `--commit <sha>` | | With `upgrade`: restrict to one package base and pin the exact AUR HEAD commit. |
+| | `--json` | off | With `upgrade`, `outdated`, `diff`, `advise`, `approve`: emit structured JSON on stdout (progress on stderr). |
 
 ## Files
 
@@ -173,15 +181,15 @@ The sandbox mounts `/usr`, `/etc` and the pacman database read-only, with a fres
 
 The one exception to `$HOME` is rustup's toolchain directory (`RUSTUP_HOME`), so Rust packages build when rustup provides `rust`. It's mounted read-only, and it's readable in both steps, `settings.toml` included. rustup can't install anything during a build, so install the toolchains and components a package needs beforehand, and set a default (`rustup default stable`) or `RUSTUP_TOOLCHAIN`: per-directory overrides don't apply to the build directory. Toolchains linked or named by a path outside the rustup directory aren't visible. Cargo's own home stays empty inside the sandbox.
 
-If an offline build fails with what looks like a network error, aurlock says so and keeps the last 60 lines of its output. The next `aurlock install` of that package offers to grant network for that commit. At that prompt, `[v]` shows the kept output before the package's files, so you can see what the build tried to reach, and `[c]` asks for a second opinion on both.
+If an offline build fails with what looks like a network error, aurlock says so and keeps the last 60 lines of its output. The next `aurlock install` of that package offers to grant network for that commit. At that prompt, `[v]` shows the kept output before the package's files, so you can see what the build tried to reach, and `[a]` asks for a second opinion on both.
 
 bubblewrap maps only your own user into the sandbox, so fakeroot only records ownership changes in `package()` (`chown root:root`, `install -o`, `cp -a`) and doesn't try them for real. The package gets the recorded owners, as it would outside the sandbox.
 
 ## Second opinion
 
-`[c]` runs `claude -p --tools "" --safe-mode --strict-mcp-config --no-session-persistence` in a fresh empty directory, with the prompt on stdin. Claude Code gets no tools, no MCP servers, hooks or other customizations, and keeps no session. The prompt has the package's name, versions, maintainer, age and flags, plus what `[v]` shows (and on an update, the diff since the approval; at the grant prompt, the failed build's output). It marks the package content as untrusted data, says there are no tools to fetch anything else, and asks for why each flag fired, a malicious likelihood and a recommendation in about ten lines. An answer normally takes seconds; after two minutes aurlock gives up and returns to the prompt. The answer is advice: approving still takes `y` or the typed name.
+`[a]` (or `[c]`) runs `claude -p --tools "" --safe-mode --strict-mcp-config --no-session-persistence --model opus` by default in a fresh empty directory, with the prompt on stdin. Claude Code gets no tools, no MCP servers, hooks or other customizations, and keeps no session. The prompt has the package's name, versions, maintainer, age and flags, plus what `[v]` shows (and on an update, the diff since the approval; at the grant prompt, the failed build's output). It marks the package content as untrusted data, says there are no tools to fetch anything else, and asks for why each flag fired, a malicious likelihood and a recommendation in about ten lines. An answer normally takes seconds; after two minutes aurlock gives up and returns to the prompt. The answer is advice: approving still takes `y` or the typed name.
 
-Set `AURLOCK_AI` to use another command. It must not have tools either.
+Configure one or more `ai_cmd = <command>` lines in `~/.config/aurlock/config` to customize the reviewer or define an ordered fallback list, or set `AURLOCK_AI` to override it for one run. Any custom command must run without tools or host-secret access.
 
 ## arcus
 

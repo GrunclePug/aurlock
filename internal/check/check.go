@@ -229,6 +229,9 @@ func considered(in *Input, file string) map[int]bool {
 	if !in.Update() {
 		return nil
 	}
+	if in.Diffs[file].Binary {
+		return nil
+	}
 	nums := map[int]bool{}
 	for _, l := range in.Diffs[file].Added {
 		nums[l.Num] = true
@@ -359,11 +362,39 @@ func what(in *Input, r *Result, pb []line) {
 		}
 		commandFlags(in, r, f, data)
 	}
+	binaryFlags(in, r, files)
 
 	extraFiles(in, r, installs)
 
 	if in.Network {
 		r.Flags = append(r.Flags, NetworkFlag())
+	}
+}
+
+func binaryFlags(in *Input, r *Result, scannedFiles []string) {
+	candidates := map[string]bool{
+		"PKGBUILD": true,
+		".SRCINFO": true,
+	}
+	for _, f := range scannedFiles {
+		candidates[f] = true
+	}
+	for f := range in.New.Files {
+		if strings.HasSuffix(f, ".install") {
+			candidates[f] = true
+		}
+	}
+	for f := range in.Diffs {
+		if strings.HasSuffix(f, ".install") {
+			candidates[f] = true
+		}
+	}
+	for _, f := range slices.Sorted(maps.Keys(candidates)) {
+		hasNUL := bytes.IndexByte(in.New.Files[f], 0) >= 0
+		isBinDiff := in.Update() && in.Diffs[f].Binary
+		if hasNUL || isBinDiff {
+			r.flag(What, f, "binary diff or NUL byte in %s", f)
+		}
 	}
 }
 

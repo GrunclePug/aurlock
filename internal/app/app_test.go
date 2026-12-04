@@ -225,7 +225,7 @@ func TestFirstInstall(t *testing.T) {
 	for _, want := range []string{
 		"solidcraft-bin 0.25.1-1 (new)   1 flag\n  ! who:   first submitted 5 days ago\n  · downloads from dl.example.org\n",
 		"==> PKGBUILD <==\npkgname=solidcraft-bin\n",
-		`type "solidcraft-bin" to approve, or [c]laude / [v]iew / [n]o: `,
+		`type "solidcraft-bin" to approve, or [a]i / [v]iew / [n]o: `,
 	} {
 		if !strings.Contains(stdout, want) {
 			t.Errorf("stdout lacks %q:\n%s", want, stdout)
@@ -286,7 +286,7 @@ func TestCleanFirstInstallTakesY(t *testing.T) {
 	h := newHarness(t)
 	h.publish("foo", "1.0-1", old)
 	code, stdout, stderr := h.run("y\n", true, "install", "foo")
-	if code != 0 || !strings.Contains(stdout, "foo 1.0-1 (new)   no flags\n") || !strings.Contains(stdout, "approve and install? [y/N/c/v] ") {
+	if code != 0 || !strings.Contains(stdout, "foo 1.0-1 (new)   no flags\n") || !strings.Contains(stdout, "approve and install? [y/N/a/v] ") {
 		t.Fatalf("exit %d\n%s\n%s", code, stdout, stderr)
 	}
 	if _, ok := h.installed("foo"); !ok {
@@ -312,7 +312,7 @@ func TestUpgrade(t *testing.T) {
 	}
 	for _, want := range []string{
 		"solidcraft-bin 0.25.1-1 → 0.26.0-1   no flags\n",
-		"approve and install? [y/N/c/v/d/g] ",
+		"approve and install? [y/N/a/v/d/g] ",
 		"-pkgver=0.25.1\n+pkgver=0.26.0\n",
 	} {
 		if !strings.Contains(stdout, want) {
@@ -506,7 +506,7 @@ func TestNetworkGrant(t *testing.T) {
 
 	// [c] gets the failed build's output with the package.
 	code, stdout, stderr := h.run("c\nfoo\n", true, "install", "foo")
-	if code != 0 || !strings.Contains(stdout, `type "foo" to grant network for this commit, or [c]laude / [v]iew / [n]o`) ||
+	if code != 0 || !strings.Contains(stdout, `type "foo" to grant network for this commit, or [a]i / [v]iew / [n]o`) ||
 		!strings.Contains(stdout, "second opinion (advice only):") {
 		t.Fatalf("exit %d\n%s\n%s", code, stdout, stderr)
 	}

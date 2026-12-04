@@ -192,6 +192,7 @@ type Line struct {
 type Diff struct {
 	Added   []Line
 	Removed []Line
+	Binary  bool
 }
 
 func (r *Repo) FileDiff(ctx context.Context, from, to, path string) (Diff, error) {
@@ -211,6 +212,9 @@ func parseDiff(out []byte) (Diff, error) {
 	for sc.Scan() {
 		line := sc.Text()
 		switch {
+		case strings.HasPrefix(line, "Binary files ") || line == "GIT binary patch":
+			d.Binary = true
+			inHunk = false
 		case strings.HasPrefix(line, "@@ "):
 			// @@ -a[,b] +c[,d] @@
 			f := strings.Fields(line)
