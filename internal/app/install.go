@@ -30,7 +30,8 @@ type options struct {
 	removemake     bool   // remove make dependencies installed for the build
 	nonInteractive bool   // never prompt stdin
 	approveClean   bool   // auto-approve strict check.IsCleanBump updates
-	tendHelper     bool   // delegate root pacman ops to /usr/local/bin/tend exec-system
+	tendHelper     bool   // delegate root pacman ops to tend exec-system
+	tendBin        string // explicit allowlisted tend path (/usr/bin/tend or /usr/local/bin/tend)
 	jsonOut        bool   // emit structured JSON report on stdout, chatter on stderr
 	onlyBase       string // upgrade only this pkgbase
 	pinCommit      string // require AUR HEAD == pinCommit

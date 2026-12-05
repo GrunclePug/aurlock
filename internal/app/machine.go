@@ -148,6 +148,7 @@ func (a *app) upgradeCmd(ctx context.Context, args []string) int {
 	fs.BoolVar(&opts.nonInteractive, "non-interactive", false, "")
 	fs.BoolVar(&opts.approveClean, "approve-clean", false, "")
 	fs.BoolVar(&opts.tendHelper, "tend-helper", false, "")
+	fs.StringVar(&opts.tendBin, "tend-bin", "", "")
 	fs.BoolVar(&opts.removemake, "removemake", false, "")
 	fs.StringVar(&opts.onlyBase, "only", "", "")
 	fs.StringVar(&opts.pinCommit, "commit", "", "")
@@ -168,6 +169,18 @@ func (a *app) upgradeCmd(ctx context.Context, args []string) int {
 	}
 	if opts.approveClean && !opts.nonInteractive {
 		return a.fail(errors.New("upgrade: --approve-clean requires --non-interactive"))
+	}
+	tendBinSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "tend-bin" {
+			tendBinSet = true
+		}
+	})
+	if tendBinSet || opts.tendBin != "" {
+		if !isAllowedTendBin(opts.tendBin) {
+			return a.fail(fmt.Errorf("upgrade: --tend-bin must be /usr/bin/tend or /usr/local/bin/tend (got %q)", opts.tendBin))
+		}
+		opts.tendHelper = true
 	}
 	return a.upgrade(ctx, opts)
 }

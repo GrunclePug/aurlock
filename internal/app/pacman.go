@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 )
 
 func pacmanInstalled(ctx context.Context) (map[string]string, error) {
@@ -85,13 +87,61 @@ func (a *app) sudoPacmanOut(ctx context.Context, opts options, args ...string) e
 	return nil
 }
 
+func isAllowedTendBin(p string) bool {
+	return p == "/usr/bin/tend" || p == "/usr/local/bin/tend"
+}
+
+func verifyRootOwnedTendBin(p string) error {
+	fi, err := os.Lstat(p)
+	if err != nil {
+		return fmt.Errorf("stat %s: %w", p, err)
+	}
+	if !fi.Mode().IsRegular() {
+		return fmt.Errorf("%s is not a regular file", p)
+	}
+	if fi.Mode().Perm()&0o022 != 0 {
+		return fmt.Errorf("%s has unsafe permissions %04o", p, fi.Mode().Perm())
+	}
+	if fi.Mode().Perm()&0o111 == 0 {
+		return fmt.Errorf("%s is not executable", p)
+	}
+	if st, ok := fi.Sys().(*syscall.Stat_t); ok && st.Uid != 0 {
+		return fmt.Errorf("%s is owned by uid %d (must be root-owned)", p, st.Uid)
+	}
+	return nil
+}
+
+func (a *app) resolveTendBin(opts options) (string, error) {
+	if a.TendBin != "" {
+		return a.TendBin, nil
+	}
+	if opts.tendBin != "" {
+		if !isAllowedTendBin(opts.tendBin) {
+			return "", fmt.Errorf("invalid --tend-bin %q", opts.tendBin)
+		}
+		if err := verifyRootOwnedTendBin(opts.tendBin); err != nil {
+			return "", err
+		}
+		return opts.tendBin, nil
+	}
+	// Legacy --tend-helper (without explicit --tend-bin) is used by tend <=0.1.0
+	// installed at /usr/local/bin/tend; prefer /usr/local/bin/tend first so
+	// existing Arch hosts don't mismatch legacy sudoers before migrating.
+	for _, cand := range []string{"/usr/local/bin/tend", "/usr/bin/tend"} {
+		if err := verifyRootOwnedTendBin(cand); err == nil {
+			return cand, nil
+		}
+	}
+	return "", errors.New("no root-owned tend binary found at /usr/bin/tend or /usr/local/bin/tend")
+}
+
 func (a *app) runTendExecSystem(ctx context.Context, opts options, op string, operands []string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	tendBin := a.TendBin
-	if tendBin == "" {
-		tendBin = "/usr/local/bin/tend"
+	tendBin, err := a.resolveTendBin(opts)
+	if err != nil {
+		return fmt.Errorf("tend exec-system %s: %w", op, err)
 	}
 	argv := []string{"-n", tendBin, "exec-system", "-proto", "1", "-op", op, "--"}
 	argv = append(argv, operands...)
@@ -150,7 +200,7 @@ func (a *app) installBuiltAUR(ctx context.Context, opts options, pkgbase string,
 	if opts.tendHelper {
 		defaultCache := filepath.Join(a.Getenv("HOME"), ".cache", "aurlock")
 		if filepath.Clean(a.paths.cache) != filepath.Clean(defaultCache) {
-			return fmt.Errorf("--tend-helper requires default cache dir %s (got %s)", defaultCache, a.paths.cache)
+			return fmt.Errorf("--tend-bin/--tend-helper requires default cache dir %s (got %s)", defaultCache, a.paths.cache)
 		}
 		rels := make([]string, 0, len(files))
 		for _, f := range files {

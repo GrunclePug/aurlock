@@ -47,7 +47,7 @@ aurlock -version
 | Command | What it does |
 |---------|--------------|
 | `install <pkg>...` | Looks the packages up, fetches their git repositories, checks them, prompts, builds and installs. |
-| `upgrade [--non-interactive] [--approve-clean] [--tend-helper] [--only <base>] [--commit <sha>] [--json]` | Like `install`, for every package aurlock installed here whose AUR commit or approval moved on. `--non-interactive` skips unapproved updates without prompting; `--approve-clean` (only with `--non-interactive`) auto-approves strict offline ancestor version bumps; `--tend-helper` delegates root pacman calls to `/usr/local/bin/tend exec-system`; `--only` / `--commit` restrict to one base and exact HEAD SHA. |
+| `upgrade [--non-interactive] [--approve-clean] [--tend-bin <path> \| --tend-helper] [--only <base>] [--commit <sha>] [--json]` | Like `install`, for every package aurlock installed here whose AUR commit or approval moved on. `--non-interactive` skips unapproved updates without prompting; `--approve-clean` (only with `--non-interactive`) auto-approves strict offline ancestor version bumps; `--tend-bin` (allowlisted `/usr/bin/tend` or `/usr/local/bin/tend`) or `--tend-helper` delegates root pacman calls to `tend exec-system`; `--only` / `--commit` restrict to one base and exact HEAD SHA. |
 | `outdated [--json]` | Lists installed packages whose AUR commit differs from the installed one, and whether that commit is approved yet. Exit 1 if any (text mode), 0 if none, 2 on error. `--json` emits flags and strict `clean_bump` status for each outdated base. |
 | `diff <base> <sha> [--json]` | Prints the diff since the approved commit (or package text files for new packages), with `truncated` set if capped or if binary/oversized files are omitted. |
 | `advise <base> <sha> [--json]` | Runs the configured AI second opinion non-interactively and prints the verdict. |
@@ -128,7 +128,8 @@ Day to day:
 | | `--removemake` | off | With `-S`: remove the make dependencies installed for the build. |
 | | `--non-interactive` | off | With `upgrade`: never prompt stdin; skip unapproved packages into the report without failing. |
 | | `--approve-clean` | off | With `upgrade --non-interactive`: auto-approve strict offline ancestor version bumps (same maintainer, zero red flags, strictly newer version under `vercmp`, only `PKGBUILD`/`.SRCINFO` literal version/checksum changes, locked source origins, byte-identical function tail). Assumes the previously approved commit was not already hostile. |
-| | `--tend-helper` | off | With `upgrade`: delegate root pacman operations to `/usr/local/bin/tend exec-system`. |
+| | `--tend-bin <path>` | off | With `upgrade`: delegate root pacman operations to an allowlisted root-owned `tend` binary (`/usr/bin/tend` or `/usr/local/bin/tend`). |
+| | `--tend-helper` | off | With `upgrade`: auto-select `/usr/bin/tend` or `/usr/local/bin/tend` for `tend exec-system`. |
 | | `--only <base>` / `--commit <sha>` | | With `upgrade`: restrict to one package base and pin the exact AUR HEAD commit. |
 | | `--json` | off | With `upgrade`, `outdated`, `diff`, `advise`, `approve`: emit structured JSON on stdout (progress on stderr). |
 

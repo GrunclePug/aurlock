@@ -560,3 +560,29 @@ done
 		t.Fatalf("expected static package pkgver mismatch to fail, code=%d stderr=%s", code, stderr)
 	}
 }
+
+func TestTendBinAllowlistAndOwnershipCheck(t *testing.T) {
+	h := newHarness(t)
+	// Arbitrary path rejected immediately by --tend-bin allowlist.
+	code, _, stderr := h.run("", false, "upgrade", "--json", "--non-interactive", "--tend-bin", "/tmp/evil-tend")
+	if code == 0 || !strings.Contains(stderr, "--tend-bin must be /usr/bin/tend or /usr/local/bin/tend") {
+		t.Fatalf("expected --tend-bin allowlist rejection, got code=%d stderr=%s", code, stderr)
+	}
+
+	// Non-root user-owned file rejected by verifyRootOwnedTendBin (when running unprivileged).
+	if os.Geteuid() != 0 {
+		userFile := filepath.Join(t.TempDir(), "tend")
+		if err := os.WriteFile(userFile, []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := verifyRootOwnedTendBin(userFile); err == nil || !strings.Contains(err.Error(), "must be root-owned") {
+			t.Fatalf("expected root-ownership rejection, got %v", err)
+		}
+	}
+
+	// Valid allowlisted path accepted by CLI flag parser.
+	code, _, stderr = h.run("", false, "upgrade", "--json", "--non-interactive", "--tend-bin", "/usr/bin/tend")
+	if code != 0 {
+		t.Fatalf("expected --tend-bin /usr/bin/tend with no packages to succeed, code=%d stderr=%s", code, stderr)
+	}
+}
