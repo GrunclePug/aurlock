@@ -332,11 +332,8 @@ func (a *app) evaluateTarget(ctx context.Context, t *target, approvals *store.Ap
 // interactively by the owner.
 func (a *app) review(ctx context.Context, opts options, t *target, upgrade bool) (bool, *pendingApprovalJSON, error) {
 	var err error
-	t.repo, err = aur.Sync(ctx, filepath.Join(a.paths.cache, "repos", t.base+".git"), aur.RepoURL(a.AURURL, t.base))
+	t.repo, t.head, err = aur.Sync(ctx, filepath.Join(a.paths.cache, "repos", t.base+".git"), aur.RepoURL(a.AURURL, t.base))
 	if err != nil {
-		return false, nil, err
-	}
-	if t.head, err = t.repo.Head(ctx); err != nil {
 		return false, nil, err
 	}
 	if opts.pinCommit != "" && t.head != opts.pinCommit {

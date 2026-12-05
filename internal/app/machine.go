@@ -199,20 +199,36 @@ func (a *app) outdatedCmd(ctx context.Context, args []string) int {
 	return a.outdated(ctx, jsonOut)
 }
 
-func (a *app) fetchHeadsParallel(ctx context.Context, bases []string) (map[string]string, error) {
+func firstWorkerErr(parentCtx context.Context, errs []error) error {
+	var fallback error
+	for _, err := range errs {
+		if err == nil {
+			continue
+		}
+		if fallback == nil {
+			fallback = err
+		}
+		if parentCtx.Err() != nil || !errors.Is(err, context.Canceled) {
+			return err
+		}
+	}
+	return fallback
+}
+
+func (a *app) fetchHeadsParallel(ctx context.Context, bases []string) (map[string]string, map[string]error, error) {
 	if len(bases) == 0 {
-		return map[string]string{}, nil
+		return map[string]string{}, map[string]error{}, nil
 	}
-	type res struct {
-		base string
-		head string
-		err  error
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
 	}
-	const maxWorkers = 4
+	const maxWorkers = 8
 	workers := min(maxWorkers, len(bases))
-	jobs := make(chan string, len(bases))
-	results := make(chan res, len(bases))
-	ctx, cancel := context.WithCancel(ctx)
+	jobs := make(chan int, len(bases))
+	headsSlice := make([]string, len(bases))
+	noHeadErrs := make([]error, len(bases))
+	errs := make([]error, len(bases))
+	workCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
 	var wg sync.WaitGroup
@@ -220,30 +236,48 @@ func (a *app) fetchHeadsParallel(ctx context.Context, bases []string) (map[strin
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for base := range jobs {
-				if ctx.Err() != nil {
+			for idx := range jobs {
+				if workCtx.Err() != nil {
 					return
 				}
-				head, err := aur.RemoteHead(ctx, aur.RepoURL(a.AURURL, base))
-				results <- res{base: base, head: head, err: err}
+				head, err := aur.RemoteHead(workCtx, aur.RepoURL(a.AURURL, bases[idx]))
+				if err != nil {
+					// Record empty/deleted repos per base without aborting the batch
+					// so outdated can skip packages absent from RPC just like upgrade.
+					if errors.Is(err, aur.ErrNoHead) {
+						noHeadErrs[idx] = err
+						continue
+					}
+					errs[idx] = err
+					cancel()
+					return
+				}
+				headsSlice[idx] = head
 			}
 		}()
 	}
-	for _, b := range bases {
-		jobs <- b
+	for i := range bases {
+		jobs <- i
 	}
 	close(jobs)
 	wg.Wait()
-	close(results)
 
-	heads := make(map[string]string, len(bases))
-	for r := range results {
-		if r.err != nil {
-			return nil, r.err
-		}
-		heads[r.base] = r.head
+	if err := firstWorkerErr(ctx, errs); err != nil {
+		return nil, nil, err
 	}
-	return heads, nil
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	heads := make(map[string]string, len(bases))
+	missingHeads := make(map[string]error)
+	for i, base := range bases {
+		if noHeadErrs[i] != nil {
+			missingHeads[base] = noHeadErrs[i]
+			continue
+		}
+		heads[base] = headsSlice[i]
+	}
+	return heads, missingHeads, nil
 }
 
 func (a *app) outdated(ctx context.Context, jsonOut bool) int {
@@ -257,27 +291,118 @@ func (a *app) outdated(ctx context.Context, jsonOut bool) int {
 	}
 	var names, bases []string
 	seenBase := map[string]bool{}
+	seenName := map[string]bool{}
 	for _, in := range installed {
 		names = append(names, in.PkgName)
+		seenName[in.PkgName] = true
 		if !seenBase[in.PkgBase] {
 			seenBase[in.PkgBase] = true
 			bases = append(bases, in.PkgBase)
 		}
 	}
-	info, err := a.rpc.Info(ctx, names)
-	if err != nil {
-		return a.fail(err)
+
+	// Collect untracked foreign candidates locally so tracked and untracked
+	// package names are queried in a single batched RPC call, overlapped with
+	// RemoteHead discovery.
+	foreign, local, uNames, uLookup, uErr := a.untrackedCandidates(ctx)
+	if uErr != nil {
+		a.warnf("can't list untracked packages: %v", uErr)
+		uLookup = nil
 	}
-	heads, err := a.fetchHeadsParallel(ctx, bases)
-	if err != nil {
-		return a.fail(err)
+	allInfoNames := make([]string, 0, len(names)+len(uLookup))
+	allInfoNames = append(allInfoNames, names...)
+	for _, u := range uLookup {
+		if !seenName[u] {
+			seenName[u] = true
+			allInfoNames = append(allInfoNames, u)
+		}
+	}
+
+	netCtx, netCancel := context.WithCancel(ctx)
+	defer netCancel()
+	var (
+		netWG        sync.WaitGroup
+		info         map[string]aur.Package
+		rpcErr       error
+		uRPCErr      error
+		heads        map[string]string
+		missingHeads map[string]error
+		headsErr     error
+	)
+	netWG.Add(2)
+	go func() {
+		defer netWG.Done()
+		switch {
+		case len(allInfoNames) == 0:
+			info = map[string]aur.Package{}
+		case len(names) == 0:
+			// Only untracked lookups exist: keep RPC failure warning-only.
+			info, uRPCErr = a.rpc.Info(netCtx, allInfoNames)
+		default:
+			info, rpcErr = a.rpc.Info(netCtx, allInfoNames)
+			if rpcErr != nil && len(uLookup) > 0 && netCtx.Err() == nil {
+				// Preserve warning-only semantics for untracked lookup failures
+				// by retrying tracked names alone if the combined RPC failed.
+				if retryInfo, rerr := a.rpc.Info(netCtx, names); rerr == nil {
+					info = retryInfo
+					uRPCErr = rpcErr
+					rpcErr = nil
+				}
+			}
+			if rpcErr != nil {
+				netCancel()
+			}
+		}
+	}()
+	go func() {
+		defer netWG.Done()
+		heads, missingHeads, headsErr = a.fetchHeadsParallel(netCtx, bases)
+		if headsErr != nil {
+			netCancel()
+		}
+	}()
+	netWG.Wait()
+
+	// Report RPC errors first (matching historical order), unless RPC only
+	// saw context.Canceled because fetchHeadsParallel failed first.
+	if rpcErr != nil && !(headsErr != nil && errors.Is(rpcErr, context.Canceled) && ctx.Err() == nil) {
+		return a.fail(rpcErr)
+	}
+	if headsErr != nil {
+		return a.fail(headsErr)
+	}
+	if rpcErr != nil {
+		return a.fail(rpcErr)
+	}
+
+	// Filter out packages removed from the AUR or reparented to another
+	// pkgbase before inspecting remote HEADs, matching aurlock upgrade.
+	eligible := make([]store.Installed, 0, len(installed))
+	for _, in := range installed {
+		p, ok := info[in.PkgName]
+		if !ok {
+			a.warnf("%s: no longer in the AUR, skipping", in.PkgName)
+			continue
+		}
+		if p.PackageBase != in.PkgBase {
+			a.warnf("%s: moved from package base %s to %s, skipping: reinstall it with aurlock install", in.PkgName, in.PkgBase, p.PackageBase)
+			continue
+		}
+		if merr := missingHeads[in.PkgBase]; merr != nil {
+			return a.fail(merr)
+		}
+		if heads[in.PkgBase] == "" {
+			return a.fail(fmt.Errorf("%s: %w", aur.RepoURL(a.AURURL, in.PkgBase), aur.ErrNoHead))
+		}
+		eligible = append(eligible, in)
 	}
 
 	untrackedCount := 0
-	if untracked, err := a.untracked(ctx); err != nil {
-		a.warnf("can't list untracked packages: %v", err)
-	} else {
-		for _, u := range untracked {
+	if uErr == nil {
+		if uRPCErr != nil && len(uLookup) > 0 {
+			a.warnf("%v", uRPCErr)
+		}
+		for _, u := range classifyUntracked(foreign, local, uNames, info, uRPCErr) {
 			if u.aur != "" && u.aur != unknown {
 				untrackedCount++
 			}
@@ -286,7 +411,7 @@ func (a *app) outdated(ctx context.Context, jsonOut bool) int {
 
 	if !jsonOut {
 		found := false
-		for _, in := range installed {
+		for _, in := range eligible {
 			head := heads[in.PkgBase]
 			if head == in.Commit {
 				continue
@@ -315,7 +440,8 @@ func (a *app) outdated(ctx context.Context, jsonOut bool) int {
 	}
 
 	// JSON mode: group outdated packages by pkgbase and sync each outdated mirror
-	// to compute accurate flags and clean_bump status.
+	// (skipping fetch when the local bare mirror is already at RemoteHead) to
+	// compute accurate flags and clean_bump status.
 	rep := outdatedJSONReport{
 		SchemaVersion:     1,
 		Packages:          []outdatedPkgJSON{},
@@ -325,7 +451,7 @@ func (a *app) outdated(ctx context.Context, jsonOut bool) int {
 	var order []*target
 	installedVer := map[string]string{}
 	installedCommit := map[string]string{}
-	for _, in := range installed {
+	for _, in := range eligible {
 		head := heads[in.PkgBase]
 		if head == in.Commit {
 			continue
@@ -344,45 +470,94 @@ func (a *app) outdated(ctx context.Context, jsonOut bool) int {
 		installedCommit[in.PkgBase] = in.Commit
 	}
 	// Also include installed/live versions from sibling subpackages of any outdated base.
-	for _, in := range installed {
+	for _, in := range eligible {
 		if t, ok := byBase[in.PkgBase]; ok {
 			t.addInstalledVersion(in.Version, live[in.PkgName])
 		}
 	}
-	for _, t := range order {
-		repo, err := aur.Sync(ctx, filepath.Join(a.paths.cache, "repos", t.base+".git"), aur.RepoURL(a.AURURL, t.base))
-		if err != nil {
+	if len(order) > 0 {
+		const maxEvalWorkers = 4
+		workers := min(maxEvalWorkers, len(order))
+		jobs := make(chan int, len(order))
+		items := make([]outdatedPkgJSON, len(order))
+		include := make([]bool, len(order))
+		evalErrs := make([]error, len(order))
+		evalCtx, evalCancel := context.WithCancel(ctx)
+		defer evalCancel()
+
+		var evalWG sync.WaitGroup
+		for range workers {
+			evalWG.Add(1)
+			go func() {
+				defer evalWG.Done()
+				for idx := range jobs {
+					if evalCtx.Err() != nil {
+						return
+					}
+					t := order[idx]
+					repo, head, err := aur.SyncIfNeeded(evalCtx, filepath.Join(a.paths.cache, "repos", t.base+".git"), aur.RepoURL(a.AURURL, t.base), heads[t.base])
+					if err != nil {
+						evalErrs[idx] = err
+						evalCancel()
+						return
+					}
+					t.repo = repo
+					t.head = head
+					// If remote HEAD moved back to the installed commit between
+					// ls-remote and fetch, omit it from outdated.
+					if t.head == installedCommit[t.base] {
+						continue
+					}
+					if t.snap, err = snapshot(evalCtx, t.repo, t.head); err != nil {
+						evalErrs[idx] = err
+						evalCancel()
+						return
+					}
+					ap, approved := approvals.Get(t.base)
+					isApprovedAtHead := approved && ap.Commit == t.head
+					item := outdatedPkgJSON{
+						PkgBase:         t.base,
+						Names:           t.names,
+						InstalledVer:    installedVer[t.base],
+						AURVer:          t.snap.SRCINFO.Version(),
+						InstalledCommit: installedCommit[t.base],
+						AURCommit:       t.head,
+						Approved:        isApprovedAtHead,
+						Maintainer:      t.rpc.Maintainer,
+					}
+					if !isApprovedAtHead {
+						ev, err := a.evaluateTarget(evalCtx, t, approvals)
+						if err != nil {
+							evalErrs[idx] = err
+							evalCancel()
+							return
+						}
+						item.Flags = flagsToJSON(ev.flags)
+						item.Notes = ev.notes
+						item.CleanBump = ev.cleanBump
+					}
+					items[idx] = item
+					include[idx] = true
+				}
+			}()
+		}
+		for i := range order {
+			jobs <- i
+		}
+		close(jobs)
+		evalWG.Wait()
+
+		if err := firstWorkerErr(ctx, evalErrs); err != nil {
 			return a.fail(err)
 		}
-		t.repo = repo
-		if t.head, err = repo.Head(ctx); err != nil {
+		if err := ctx.Err(); err != nil {
 			return a.fail(err)
 		}
-		if t.snap, err = snapshot(ctx, t.repo, t.head); err != nil {
-			return a.fail(err)
-		}
-		ap, approved := approvals.Get(t.base)
-		isApprovedAtHead := approved && ap.Commit == t.head
-		item := outdatedPkgJSON{
-			PkgBase:         t.base,
-			Names:           t.names,
-			InstalledVer:    installedVer[t.base],
-			AURVer:          t.snap.SRCINFO.Version(),
-			InstalledCommit: installedCommit[t.base],
-			AURCommit:       t.head,
-			Approved:        isApprovedAtHead,
-			Maintainer:      t.rpc.Maintainer,
-		}
-		if !isApprovedAtHead {
-			ev, err := a.evaluateTarget(ctx, t, approvals)
-			if err != nil {
-				return a.fail(err)
+		for i, ok := range include {
+			if ok {
+				rep.Packages = append(rep.Packages, items[i])
 			}
-			item.Flags = flagsToJSON(ev.flags)
-			item.Notes = ev.notes
-			item.CleanBump = ev.cleanBump
 		}
-		rep.Packages = append(rep.Packages, item)
 	}
 	return a.writeJSON(rep)
 }
@@ -394,11 +569,7 @@ func (a *app) syncTargetForCommit(ctx context.Context, pkgbase, commit string) (
 	if !store.ValidCommit(commit) {
 		return nil, "", fmt.Errorf("invalid commit %q", commit)
 	}
-	repo, err := aur.Sync(ctx, filepath.Join(a.paths.cache, "repos", pkgbase+".git"), aur.RepoURL(a.AURURL, pkgbase))
-	if err != nil {
-		return nil, "", err
-	}
-	head, err := repo.Head(ctx)
+	repo, head, err := aur.Sync(ctx, filepath.Join(a.paths.cache, "repos", pkgbase+".git"), aur.RepoURL(a.AURURL, pkgbase))
 	if err != nil {
 		return nil, "", err
 	}

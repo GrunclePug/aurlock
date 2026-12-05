@@ -2,9 +2,16 @@ package aur_test
 
 import (
 	"context"
+	"errors"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
+	"sync"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/grunclepug/aurlock/internal/aur"
 	"github.com/grunclepug/aurlock/internal/testaur"
@@ -30,22 +37,28 @@ func TestRepo(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "repos", "foo.git")
 	url := aur.RepoURL(fake.URL, "foo")
 
-	repo, err := aur.Sync(ctx, dir, url)
+	repo, head, err := aur.Sync(ctx, dir, url)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if head, _ := repo.Head(ctx); head != c1 {
-		t.Errorf("head %s, want %s", head, c1)
+	if head != c1 {
+		t.Errorf("sync head %s, want %s", head, c1)
+	}
+	if h, _ := repo.Head(ctx); h != c1 {
+		t.Errorf("head %s, want %s", h, c1)
 	}
 	c2 := fake.Commit("foo", "B <b@example.org>", map[string]string{"PKGBUILD": "one\n2\nthree\nfour\n", "run.sh": "", "new.txt": "n\n"})
 	if remote, err := aur.RemoteHead(ctx, url); err != nil || remote != c2 {
 		t.Errorf("remote head %s %v", remote, err)
 	}
-	if repo, err = aur.Sync(ctx, dir, url); err != nil {
+	if repo, head, err = aur.Sync(ctx, dir, url); err != nil {
 		t.Fatal(err)
 	}
-	if head, _ := repo.Head(ctx); head != c2 {
-		t.Errorf("head after fetch %s", head)
+	if head != c2 {
+		t.Errorf("sync head after fetch %s, want %s", head, c2)
+	}
+	if h, _ := repo.Head(ctx); h != c2 {
+		t.Errorf("head after fetch %s", h)
 	}
 	if !repo.HasCommit(ctx, c1) || repo.HasCommit(ctx, "0123456789012345678901234567890123456789") {
 		t.Error("HasCommit")
@@ -86,5 +99,148 @@ func TestRepo(t *testing.T) {
 	if authors, _ := repo.Authors(ctx, c1+".."+c2); !slices.Equal(authors, []string{"B <b@example.org>"}) {
 		t.Errorf("authors = %v", authors)
 	}
+}
 
+func TestSyncConcurrentSameMirrorAndLockWaitTimeout(t *testing.T) {
+	ctx := context.Background()
+	fake := testaur.New(t)
+	c1 := fake.Commit("racepkg", "A <a@example.org>", map[string]string{"PKGBUILD": "one\n", ".SRCINFO": "x\n"})
+	dir := filepath.Join(t.TempDir(), "repos", "racepkg.git")
+	url := aur.RepoURL(fake.URL, "racepkg")
+
+	// 1. Concurrent initial clones of the exact same mirror must serialize cleanly.
+	const n = 6
+	var wg sync.WaitGroup
+	errs := make([]error, n)
+	heads := make([]string, n)
+	for i := range n {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			_, head, err := aur.Sync(ctx, dir, url)
+			if err != nil {
+				errs[idx] = err
+				return
+			}
+			heads[idx] = head
+		}(i)
+	}
+	wg.Wait()
+	for i := range n {
+		if errs[i] != nil {
+			t.Fatalf("initial concurrent Sync[%d] failed: %v", i, errs[i])
+		}
+		if heads[i] != c1 {
+			t.Fatalf("initial concurrent Sync[%d] head=%s, want %s", i, heads[i], c1)
+		}
+	}
+
+	// Sidecar lock file must live beside dir, never inside it.
+	lockPath := dir + ".lock"
+	if _, err := os.Stat(lockPath); err != nil {
+		t.Fatalf("expected sidecar lock file %s: %v", lockPath, err)
+	}
+
+	// 2. Concurrent fetches after a new commit must also serialize cleanly.
+	c2 := fake.Commit("racepkg", "A <a@example.org>", map[string]string{"PKGBUILD": "two\n", ".SRCINFO": "x\n"})
+	for i := range n {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			_, head, err := aur.Sync(ctx, dir, url)
+			if err != nil {
+				errs[idx] = err
+				return
+			}
+			heads[idx] = head
+		}(i)
+	}
+	wg.Wait()
+	for i := range n {
+		if errs[i] != nil {
+			t.Fatalf("fetch concurrent Sync[%d] failed: %v", i, errs[i])
+		}
+		if heads[i] != c2 {
+			t.Fatalf("fetch concurrent Sync[%d] head=%s, want %s", i, heads[i], c2)
+		}
+	}
+
+	// 3. Holding the sidecar lock causes a Sync with a short deadline to return busy without clobbering dir.
+	lf, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lf.Close()
+	if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatal(err)
+	}
+	defer syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
+
+	tCtx, cancel := context.WithTimeout(ctx, 120*time.Millisecond)
+	defer cancel()
+	if _, _, err := aur.Sync(tCtx, dir, url); err == nil || !strings.Contains(err.Error(), "mirror lock busy") {
+		t.Fatalf("expected mirror lock busy error, got %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "HEAD")); err != nil {
+		t.Fatalf("existing mirror must remain intact after lock timeout: %v", err)
+	}
+}
+
+func TestSyncIfNeededAtomicTempCleanupAndErrNoHead(t *testing.T) {
+	ctx := context.Background()
+	fake := testaur.New(t)
+	c1 := fake.Commit("fastpkg", "A <a@example.org>", map[string]string{"PKGBUILD": "one\n", ".SRCINFO": "x\n"})
+	reposDir := filepath.Join(t.TempDir(), "repos")
+	dir := filepath.Join(reposDir, "fastpkg.git")
+	url := aur.RepoURL(fake.URL, "fastpkg")
+
+	// Pre-create a stale temp dir from an earlier interrupted clone; Sync must sweep it.
+	staleTmp := dir + ".tmp-stale"
+	if err := os.MkdirAll(staleTmp, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, head, err := aur.Sync(ctx, dir, url); err != nil || head != c1 {
+		t.Fatalf("initial Sync: head=%s err=%v", head, err)
+	}
+	if _, err := os.Stat(staleTmp); !os.IsNotExist(err) {
+		t.Fatalf("expected stale temp dir %s to be cleaned up, err=%v", staleTmp, err)
+	}
+
+	// SyncIfNeeded with matching wantHead skips fetch even if given an unreachable URL.
+	if _, head, err := aur.SyncIfNeeded(ctx, dir, "http://127.0.0.1:1/unreachable.git", c1); err != nil || head != c1 {
+		t.Fatalf("SyncIfNeeded(matching head) should skip network: head=%s err=%v", head, err)
+	}
+
+	// When remote advances, SyncIfNeeded with the new wantHead fetches it.
+	c2 := fake.Commit("fastpkg", "A <a@example.org>", map[string]string{"PKGBUILD": "two\n", ".SRCINFO": "x\n"})
+	if _, head, err := aur.SyncIfNeeded(ctx, dir, url, c2); err != nil || head != c2 {
+		t.Fatalf("SyncIfNeeded(new head) = head=%s err=%v, want %s", head, err, c2)
+	}
+
+	// Empty bare repo (0 commits) returns wrapped ErrNoHead from RemoteHead and Sync,
+	// and Sync must not publish an empty dir.
+	emptyBare := filepath.Join(fake.Dir, "repos", "emptypkg.git")
+	if out, err := exec.Command("git", "init", "-q", "--bare", "-b", "master", emptyBare).CombinedOutput(); err != nil {
+		t.Fatalf("git init bare: %v\n%s", err, out)
+	}
+	emptyURL := aur.RepoURL(fake.URL, "emptypkg")
+	if _, err := aur.RemoteHead(ctx, emptyURL); !errors.Is(err, aur.ErrNoHead) {
+		t.Fatalf("RemoteHead(empty) = %v, want ErrNoHead", err)
+	}
+	emptyDir := filepath.Join(reposDir, "emptypkg.git")
+	if _, _, err := aur.Sync(ctx, emptyDir, emptyURL); !errors.Is(err, aur.ErrNoHead) {
+		t.Fatalf("Sync(empty) = %v, want ErrNoHead", err)
+	}
+	if _, err := os.Stat(emptyDir); !os.IsNotExist(err) {
+		t.Fatalf("empty repo must not be published at %s, stat err=%v", emptyDir, err)
+	}
+}
+
+func TestRunGitWrapsCanceledContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := aur.RemoteHead(ctx, "http://127.0.0.1:1/never.git")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("RemoteHead(canceled) = %v, want errors.Is(context.Canceled)", err)
+	}
 }

@@ -18,11 +18,12 @@ import (
 )
 
 type AUR struct {
-	t    testing.TB
-	Dir  string
-	URL  string
-	mu   sync.Mutex
-	info map[string]map[string]any
+	t         testing.TB
+	Dir       string
+	URL       string
+	mu        sync.Mutex
+	info      map[string]map[string]any
+	infoCalls int
 }
 
 // Isolate keeps git in tests away from the user's configuration.
@@ -55,6 +56,7 @@ func New(t testing.TB) *AUR {
 func (a *AUR) serveInfo(w http.ResponseWriter, r *http.Request) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	a.infoCalls++
 	results := []map[string]any{}
 	for _, name := range r.URL.Query()["arg[]"] {
 		if p, ok := a.info[name]; ok {
@@ -62,6 +64,12 @@ func (a *AUR) serveInfo(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	json.NewEncoder(w).Encode(map[string]any{"version": 5, "type": "multiinfo", "resultcount": len(results), "results": results})
+}
+
+func (a *AUR) InfoCalls() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.infoCalls
 }
 
 type Package struct {

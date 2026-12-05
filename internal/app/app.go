@@ -390,25 +390,21 @@ type untrackedPkg struct {
 // unknown is the AUR version when the AUR can't be reached.
 const unknown = "?"
 
-// untracked lists foreign packages aurlock didn't install: ones from
-// before aurlock, and locally built ones. They're shown, never adopted
-// automatically, since a local package can share an AUR package's name.
-// Nothing in an installed package tells the two apart, so the local file
-// names the local builds; they're never offered for adoption.
-func (a *app) untracked(ctx context.Context) ([]untrackedPkg, error) {
-	foreign, err := pacmanForeign(ctx)
+// untrackedCandidates collects foreign packages aurlock didn't install and
+// returns the subset needing AUR RPC lookup (excluding packages listed in local).
+func (a *app) untrackedCandidates(ctx context.Context) (foreign map[string]string, local map[string]bool, names, lookup []string, err error) {
+	foreign, err = pacmanForeign(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, nil, nil, err
 	}
-	local, err := store.LoadLocal(a.paths.local)
+	local, err = store.LoadLocal(a.paths.local)
 	if err != nil {
-		return nil, err
+		return nil, nil, nil, nil, err
 	}
 	log, err := store.LoadInstalled(a.paths.installed)
 	if err != nil {
-		return nil, err
+		return nil, nil, nil, nil, err
 	}
-	var names, lookup []string
 	for name := range foreign {
 		if _, ok := log.Get(name); !ok {
 			names = append(names, name)
@@ -418,21 +414,20 @@ func (a *app) untracked(ctx context.Context) ([]untrackedPkg, error) {
 		}
 	}
 	slices.Sort(names)
+	slices.Sort(lookup)
+	return foreign, local, names, lookup, nil
+}
+
+func classifyUntracked(foreign map[string]string, local map[string]bool, names []string, info map[string]aur.Package, rpcErr error) []untrackedPkg {
 	if len(names) == 0 {
-		return nil, nil
+		return nil
 	}
-	var info map[string]aur.Package
-	if len(lookup) > 0 {
-		if info, err = a.rpc.Info(ctx, lookup); err != nil {
-			a.warnf("%v", err)
-		}
-	}
-	var out []untrackedPkg
+	out := make([]untrackedPkg, 0, len(names))
 	for _, n := range names {
 		u := untrackedPkg{name: n, version: foreign[n], local: local[n]}
 		switch {
 		case u.local: // never looked up
-		case err != nil:
+		case rpcErr != nil:
 			u.aur = unknown
 		default:
 			if p, ok := info[n]; ok {
@@ -441,7 +436,27 @@ func (a *app) untracked(ctx context.Context) ([]untrackedPkg, error) {
 		}
 		out = append(out, u)
 	}
-	return out, nil
+	return out
+}
+
+// untracked lists foreign packages aurlock didn't install: ones from
+// before aurlock, and locally built ones. They're shown, never adopted
+// automatically, since a local package can share an AUR package's name.
+// Nothing in an installed package tells the two apart, so the local file
+// names the local builds; they're never offered for adoption.
+func (a *app) untracked(ctx context.Context) ([]untrackedPkg, error) {
+	foreign, local, names, lookup, err := a.untrackedCandidates(ctx)
+	if err != nil || len(names) == 0 {
+		return nil, err
+	}
+	var info map[string]aur.Package
+	var rpcErr error
+	if len(lookup) > 0 {
+		if info, rpcErr = a.rpc.Info(ctx, lookup); rpcErr != nil {
+			a.warnf("%v", rpcErr)
+		}
+	}
+	return classifyUntracked(foreign, local, names, info, rpcErr), nil
 }
 
 func (a *app) forget(names []string) int {

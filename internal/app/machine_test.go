@@ -3,6 +3,8 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,6 +14,7 @@ import (
 
 	"github.com/grunclepug/aurlock/internal/check"
 	"github.com/grunclepug/aurlock/internal/srcinfo"
+	"github.com/grunclepug/aurlock/internal/testaur"
 )
 
 func hex64(ch string) string {
@@ -584,5 +587,133 @@ func TestTendBinAllowlistAndOwnershipCheck(t *testing.T) {
 	code, _, stderr = h.run("", false, "upgrade", "--json", "--non-interactive", "--tend-bin", "/usr/bin/tend")
 	if code != 0 {
 		t.Fatalf("expected --tend-bin /usr/bin/tend with no packages to succeed, code=%d stderr=%s", code, stderr)
+	}
+}
+
+func TestOutdatedSingleRPCCallAndDeterministicParallelOrder(t *testing.T) {
+	h := newHarness(t)
+
+	// Publish 6 tracked packages in unsorted order and update all 6 so the
+	// parallel JSON sync/eval pool runs concurrently while preserving
+	// InstalledLog.List()'s deterministic alphabetical order.
+	publishOrder := []string{"zeta-pkg", "alpha-pkg", "mid-pkg", "beta-pkg", "omega-pkg", "gamma-pkg"}
+	wantOrder := []string{"alpha-pkg", "beta-pkg", "gamma-pkg", "mid-pkg", "omega-pkg", "zeta-pkg"}
+	for i, name := range publishOrder {
+		c1 := h.publish(name, "1.0-1", 60*24*time.Hour, withSum(hex64("1")))
+		h.approve(name, c1, "1.0-1", false)
+		h.markInstalled(name, name, c1, "1.0-1")
+		h.publish(name, "1.1-1", 60*24*time.Hour, withSum(hex64(string(rune('a'+i)))))
+	}
+
+	// Add an untracked foreign package that exists in the AUR (installed in fake pacman, not in aurlock installed log).
+	h.publish("stray-aur", "2.0-1", 60*24*time.Hour)
+	f, err := os.OpenFile(filepath.Join(h.state, "installed"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString("stray-aur 2.0-1\n"); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	f.Close()
+
+	beforeCalls := h.aur.InfoCalls()
+	code, out, stderr := h.run("", false, "outdated", "--json")
+	if code != 0 {
+		t.Fatalf("outdated --json: code=%d stderr=%s", code, stderr)
+	}
+	afterCalls := h.aur.InfoCalls()
+	if got := afterCalls - beforeCalls; got != 1 {
+		t.Fatalf("expected exactly 1 batched /rpc/v5/info call for tracked + untracked packages, got %d", got)
+	}
+
+	var rep outdatedJSONReport
+	if err := json.Unmarshal([]byte(out), &rep); err != nil {
+		t.Fatalf("unmarshal outdated JSON: %v\n%s", err, out)
+	}
+	if rep.UntrackedAURCount != 1 {
+		t.Fatalf("untracked_aur_count = %d, want 1", rep.UntrackedAURCount)
+	}
+	if len(rep.Packages) != len(wantOrder) {
+		t.Fatalf("got %d packages, want %d: %+v", len(rep.Packages), len(wantOrder), rep.Packages)
+	}
+	for i, want := range wantOrder {
+		if rep.Packages[i].PkgBase != want {
+			t.Fatalf("package[%d] = %q, want %q (full order: %+v)", i, rep.Packages[i].PkgBase, want, rep.Packages)
+		}
+		if !rep.Packages[i].CleanBump {
+			t.Fatalf("expected %s to be clean_bump=true, got %+v", want, rep.Packages[i])
+		}
+	}
+}
+
+func TestOutdatedSkipsDeletedAndReparentedPackages(t *testing.T) {
+	h := newHarness(t)
+
+	// 1. Healthy outdated package.
+	c1 := h.publish("goodpkg", "1.0-1", 60*24*time.Hour, withSum(hex64("1")))
+	h.approve("goodpkg", c1, "1.0-1", false)
+	h.markInstalled("goodpkg", "goodpkg", c1, "1.0-1")
+	c2 := h.publish("goodpkg", "1.1-1", 60*24*time.Hour, withSum(hex64("a")))
+
+	// 2. Deleted AUR package: absent from RPC info, empty bare git repo (matching live AUR exit-0 empty ls-remote).
+	goneBare := filepath.Join(h.aur.Dir, "repos", "gonepkg.git")
+	if out, err := exec.Command("git", "init", "-q", "--bare", "-b", "master", goneBare).CombinedOutput(); err != nil {
+		t.Fatalf("git init bare: %v\n%s", err, out)
+	}
+	h.markInstalled("gonepkg", "gonepkg", hex64("3")[:40], "1.0-1")
+
+	// 3. Reparented package: installed under old-base, now lives under new-base in RPC.
+	oldBase := filepath.Join(h.aur.Dir, "repos", "old-base.git")
+	if out, err := exec.Command("git", "init", "-q", "--bare", "-b", "master", oldBase).CombinedOutput(); err != nil {
+		t.Fatalf("git init bare: %v\n%s", err, out)
+	}
+	h.aur.SetInfo(testaur.Package{Name: "movedpkg", Base: "new-base", Version: "2.0-1", Maintainer: "someone"})
+	h.markInstalled("movedpkg", "old-base", hex64("4")[:40], "1.0-1")
+
+	// Text mode: warns on gonepkg & movedpkg, prints only goodpkg, exits 1 (outdated found).
+	code, out, stderr := h.run("", false, "outdated")
+	if code != 1 {
+		t.Fatalf("outdated text: code=%d stdout=%s stderr=%s", code, out, stderr)
+	}
+	if !strings.Contains(out, "goodpkg 1.0-1 -> 1.1-1") || strings.Contains(out, "gonepkg") || strings.Contains(out, "movedpkg") {
+		t.Fatalf("unexpected text stdout:\n%s", out)
+	}
+	if !strings.Contains(stderr, "gonepkg: no longer in the AUR, skipping") || !strings.Contains(stderr, "movedpkg: moved from package base old-base to new-base") {
+		t.Fatalf("expected skip warnings on stderr, got:\n%s", stderr)
+	}
+
+	// JSON mode: succeeds with exit 0 and reports only goodpkg.
+	code, out, stderr = h.run("", false, "outdated", "--json")
+	if code != 0 {
+		t.Fatalf("outdated --json: code=%d stderr=%s", code, stderr)
+	}
+	var rep outdatedJSONReport
+	if err := json.Unmarshal([]byte(out), &rep); err != nil {
+		t.Fatalf("unmarshal outdated json: %v\n%s", err, out)
+	}
+	if len(rep.Packages) != 1 || rep.Packages[0].PkgBase != "goodpkg" || rep.Packages[0].AURCommit != c2 {
+		t.Fatalf("unexpected JSON packages: %+v", rep.Packages)
+	}
+
+	// Active package in RPC whose git repo has no HEAD must still fail.
+	brokenBare := filepath.Join(h.aur.Dir, "repos", "brokenpkg.git")
+	if out, err := exec.Command("git", "init", "-q", "--bare", "-b", "master", brokenBare).CombinedOutput(); err != nil {
+		t.Fatalf("git init bare: %v\n%s", err, out)
+	}
+	h.aur.SetInfo(testaur.Package{Name: "brokenpkg", Base: "brokenpkg", Version: "1.0-1", Maintainer: "someone"})
+	h.markInstalled("brokenpkg", "brokenpkg", hex64("5")[:40], "1.0-1")
+	code, _, stderr = h.run("", false, "outdated", "--json")
+	if code == 0 || !strings.Contains(stderr, "no HEAD") {
+		t.Fatalf("expected active RPC package with empty repo to fail with no HEAD, code=%d stderr=%s", code, stderr)
+	}
+}
+
+func TestFirstWorkerErrPrefersRootCauseOverCanceledSibling(t *testing.T) {
+	rootCause := errors.New("git ls-remote: 503 Service Unavailable")
+	canceledSibling := fmt.Errorf("git ls-remote: %w", context.Canceled)
+	got := firstWorkerErr(context.Background(), []error{canceledSibling, nil, rootCause})
+	if !errors.Is(got, rootCause) {
+		t.Fatalf("firstWorkerErr = %v, want rootCause (%v)", got, rootCause)
 	}
 }
