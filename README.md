@@ -15,13 +15,13 @@ AUR packages get taken over, and the next update quietly changes what the PKGBUI
 * **Sandboxed builds**: makepkg runs in bubblewrap with the system read-only and `$HOME` hidden. Sources download in one step, and the build itself runs offline unless you grant it network.
 * **Second opinion**: `[a]` asks the configured AI reviewer (Claude Code by default), without tools, to explain the flags. It's advice only and never approves.
 * **arcus compatible**: handles the yay-style calls arcus makes, so it can replace yay.
-* **Pure Go**: standard library only, built with `CGO_ENABLED=0` into one static binary.
+* **Pure Go**: built with `CGO_ENABLED=0` into one static binary with minimal pure-Go dependencies (`github.com/grunclepug/rig` and `github.com/BurntSushi/toml`).
 
 ## Installation
 
 ### Requirements
 
-* Go 1.27.3 or later and Make, to build.
+* Go 1.27.4 or later and Make, to build.
 * At runtime: git, pacman, makepkg (base-devel), bubblewrap and sudo. gpg for packages with signed sources. Claude Code (`claude`) for the optional second opinion.
 
 ### Build
@@ -41,7 +41,7 @@ aurlock upgrade                  # the same, for everything installed with aurlo
 aurlock outdated                 # list pending updates; exit 1 if any
 aurlock list                     # approvals, what's installed here, and what isn't tracked
 aurlock forget solidcraft-bin    # drop an approval (doesn't uninstall)
-aurlock -version
+aurlock --version
 ```
 
 | Command | What it does |
@@ -116,7 +116,7 @@ Day to day:
 
 | Variable | Flag | Default | Description |
 |----------|------|---------|-------------|
-| `XDG_CONFIG_HOME` | | `~/.config` | Holds `aurlock/approved`, `aurlock/local`, and optional `aurlock/config`. |
+| `XDG_CONFIG_HOME` | | `~/.config` | Holds `aurlock/approved`, `aurlock/local`, and optional `aurlock/config.toml`. |
 | `XDG_STATE_HOME` | | `~/.local/state` | Holds `aurlock/installed` and network hints. |
 | `XDG_CACHE_HOME` | | `~/.cache` | Holds `aurlock/`: git mirrors, builds, sources, packages and the keyring. |
 | `PAGER` | | `less` | Pager for `[v]`. |
@@ -138,6 +138,7 @@ Day to day:
 | Path | What | Shared |
 |------|------|--------|
 | `~/.config/aurlock/approved` | Approvals, one line per package base. | Yes, if you sync it. |
+| `~/.config/aurlock/config.toml` | Optional TOML configuration (`ai_cmds`), strictly validated. | If you like. |
 | `~/.config/aurlock/local` | Packages built locally rather than from the AUR, one name per line, `#` comments allowed. aurlock only reads it. | If you like. |
 | `~/.local/state/aurlock/installed` | Which approved commit each installed package came from. | No |
 | `~/.local/state/aurlock/needs-network/` | Packages whose last offline build looked like a network failure: the commit, then the end of the build's output. | No |
@@ -190,7 +191,16 @@ bubblewrap maps only your own user into the sandbox, so fakeroot only records ow
 
 `[a]` (or `[c]`) runs `claude -p --tools "" --safe-mode --strict-mcp-config --no-session-persistence --model opus` by default in a fresh empty directory, with the prompt on stdin. Claude Code gets no tools, no MCP servers, hooks or other customizations, and keeps no session. The prompt has the package's name, versions, maintainer, age and flags, plus what `[v]` shows (and on an update, the diff since the approval; at the grant prompt, the failed build's output). It marks the package content as untrusted data, says there are no tools to fetch anything else, and asks for why each flag fired, a malicious likelihood and a recommendation in about ten lines. An answer normally takes seconds; after two minutes aurlock gives up and returns to the prompt. The answer is advice: approving still takes `y` or the typed name.
 
-Configure one or more `ai_cmd = <command>` lines in `~/.config/aurlock/config` to customize the reviewer or define an ordered fallback list, or set `AURLOCK_AI` to override it for one run. Any custom command must run without tools or host-secret access.
+Configure `ai_cmds` in `~/.config/aurlock/config.toml` (strictly validated; unknown keys fail fast) to customize the reviewer or define an ordered fallback list, or set `AURLOCK_AI` to override it for one run:
+
+```toml
+ai_cmds = [
+  'claude -p --tools "" --safe-mode --strict-mcp-config --no-session-persistence --model opus',
+  'claude -p --tools "" --safe-mode --strict-mcp-config --no-session-persistence --model sonnet',
+]
+```
+
+Any custom command must run without tools or host-secret access. If a legacy `~/.config/aurlock/config` file exists without `config.toml`, aurlock warns on stderr and uses the defaults until you migrate.
 
 ## arcus
 

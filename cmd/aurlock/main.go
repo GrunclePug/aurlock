@@ -9,6 +9,7 @@ import (
 	"syscall"
 
 	"github.com/grunclepug/aurlock/internal/app"
+	"github.com/grunclepug/rig/tty"
 )
 
 // Version is set at build time.
@@ -21,14 +22,12 @@ func main() {
 		<-ctx.Done()
 		stop()
 	}()
-	fi, err := os.Stdin.Stat()
-	tty := err == nil && fi.Mode()&os.ModeCharDevice != 0
 	code := app.Run(ctx, app.Env{
 		Args:    os.Args[1:],
 		Stdin:   os.Stdin,
 		Stdout:  os.Stdout,
 		Stderr:  os.Stderr,
-		TTY:     tty,
+		TTY:     tty.IsTerminal(os.Stdin),
 		Getenv:  os.Getenv,
 		Version: Version,
 	})

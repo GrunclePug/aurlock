@@ -6,6 +6,7 @@ package app
 import (
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -19,6 +20,8 @@ import (
 	"github.com/grunclepug/aurlock/internal/aur"
 	"github.com/grunclepug/aurlock/internal/prompt"
 	"github.com/grunclepug/aurlock/internal/store"
+	"github.com/grunclepug/rig/flexflag"
+	"github.com/grunclepug/rig/xdg"
 )
 
 // Env is everything aurlock takes from its surroundings.
@@ -45,16 +48,18 @@ const (
 const usage = `usage: aurlock <command> [args]
 
 commands:
-  install <pkg>...   check, prompt, build and install AUR packages
-  upgrade [flags]    upgrade installed packages with a newer AUR commit or approval
-  outdated [--json]  list installed packages with a newer AUR commit or approval;
-                     exit 1 if any (text mode), 0 if none, 2 on error
-  diff <base> <sha>  show diff (or package files for new packages) as JSON
-  advise <base> <sha> ask the configured AI reviewer for a second opinion as JSON
+  install <pkg>...     check, prompt, build and install AUR packages
+  upgrade [flags]      upgrade installed packages with a newer AUR commit or approval
+  outdated [--json]    list installed packages with a newer AUR commit or approval;
+                       exit 1 if any (text mode), 0 if none, 2 on error
+  diff <base> <sha>    show diff since approval (or package files for new packages)
+  advise <base> <sha>  ask the configured AI reviewer for a second opinion
   approve <base> <sha> record an approval for the fetched AUR HEAD commit
-  list               approvals, and what's installed here
-  forget <pkg>...    drop approvals (doesn't uninstall)
-  -version           print the version
+  list                 approvals, and what's installed here
+  forget <pkg>...      drop approvals (doesn't uninstall)
+  --version            print the version
+
+Run "aurlock <command> --help" for command flags and details.
 
 pacman-style calls, for arcus:
   aurlock --removemake -S --needed [--noconfirm] <pkg>...
@@ -73,7 +78,7 @@ type app struct {
 
 type paths struct {
 	approved  string
-	config    string // optional user config (~/.config/aurlock/config)
+	config    string // optional user config (~/.config/aurlock/config.toml)
 	local     string // packages built locally, not from the AUR
 	installed string
 	hints     string // packages whose offline build looked like a network failure
@@ -81,26 +86,78 @@ type paths struct {
 }
 
 func newPaths(getenv func(string) string) (paths, error) {
-	home := getenv("HOME")
-	if home == "" {
-		return paths{}, errors.New("HOME isn't set")
+	r := xdg.Resolver{Getenv: getenv}
+	config, err := r.ConfigDir("aurlock")
+	if err != nil {
+		return paths{}, err
 	}
-	xdg := func(key, fallback string) string {
-		if v := getenv(key); filepath.IsAbs(v) {
-			return v
-		}
-		return filepath.Join(home, fallback)
+	state, err := r.StateDir("aurlock")
+	if err != nil {
+		return paths{}, err
 	}
-	state := filepath.Join(xdg("XDG_STATE_HOME", ".local/state"), "aurlock")
-	config := filepath.Join(xdg("XDG_CONFIG_HOME", ".config"), "aurlock")
+	cache, err := r.CacheDir("aurlock")
+	if err != nil {
+		return paths{}, err
+	}
 	return paths{
 		approved:  filepath.Join(config, "approved"),
-		config:    filepath.Join(config, "config"),
+		config:    filepath.Join(config, "config.toml"),
 		local:     filepath.Join(config, "local"),
 		installed: filepath.Join(state, "installed"),
 		hints:     filepath.Join(state, "needs-network"),
-		cache:     filepath.Join(xdg("XDG_CACHE_HOME", ".cache"), "aurlock"),
+		cache:     cache,
 	}, nil
+}
+
+func (a *app) initState() error {
+	var err error
+	if a.paths, err = newPaths(a.Getenv); err != nil {
+		return err
+	}
+	if a.cfg, err = store.LoadConfig(a.paths.config, a.warnf); err != nil {
+		return err
+	}
+	a.warnConflicts()
+	return nil
+}
+
+func newFlagSet(name string) *flag.FlagSet {
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	fs.Usage = func() {}
+	return fs
+}
+
+func writeSubcommandUsage(w io.Writer, synopsis, summary string, fs *flag.FlagSet) {
+	fmt.Fprintf(w, "usage: %s\n", synopsis)
+	if summary != "" {
+		fmt.Fprintf(w, "\n%s\n", summary)
+	}
+	var flags []*flag.Flag
+	fs.VisitAll(func(f *flag.Flag) {
+		flags = append(flags, f)
+	})
+	if len(flags) == 0 {
+		return
+	}
+	fmt.Fprintln(w, "\nflags:")
+	tw := tabwriter.NewWriter(w, 0, 0, 3, ' ', 0)
+	for _, f := range flags {
+		prefix := "--"
+		if len(f.Name) == 1 {
+			prefix = "-"
+		}
+		argName, desc := flag.UnquoteUsage(f)
+		spec := prefix + f.Name
+		if argName != "" {
+			spec += " " + argName
+		}
+		if f.DefValue != "" && f.DefValue != "false" && f.DefValue != "0" {
+			desc = fmt.Sprintf("%s (default %s)", desc, f.DefValue)
+		}
+		fmt.Fprintf(tw, "  %s\t%s\n", spec, desc)
+	}
+	tw.Flush()
 }
 
 func Run(ctx context.Context, env Env) int {
@@ -123,18 +180,20 @@ func Run(ctx context.Context, env Env) int {
 	case "-version", "--version":
 		fmt.Fprintln(env.Stdout, "aurlock", env.Version)
 		return exitOK
-	case "-h", "-help", "--help", "help":
+	case "-h", "-help", "--help":
 		fmt.Fprint(env.Stdout, usage)
 		return exitOK
+	case "help":
+		if len(args) == 1 {
+			fmt.Fprint(env.Stdout, usage)
+			return exitOK
+		}
+		if len(args) == 2 && !strings.HasPrefix(args[1], "-") && args[1] != "help" {
+			return a.dispatch(ctx, []string{args[1], "--help"})
+		}
+		fmt.Fprintf(env.Stderr, "aurlock: unknown help topic %q\n%s", strings.Join(args[1:], " "), usage)
+		return exitError
 	}
-	var err error
-	if a.paths, err = newPaths(env.Getenv); err != nil {
-		return a.fail(err)
-	}
-	if a.cfg, err = store.LoadConfig(a.paths.config, a.warnf); err != nil {
-		return a.fail(err)
-	}
-	a.warnConflicts()
 	code := a.dispatch(ctx, args)
 	if ctx.Err() != nil {
 		fmt.Fprintln(env.Stderr, "\naurlock: interrupted")
@@ -146,7 +205,7 @@ func Run(ctx context.Context, env Env) int {
 func (a *app) dispatch(ctx context.Context, args []string) int {
 	switch args[0] {
 	case "install":
-		return a.install(ctx, options{}, args[1:])
+		return a.installCmd(ctx, args[1:])
 	case "upgrade":
 		return a.upgradeCmd(ctx, args[1:])
 	case "outdated":
@@ -158,18 +217,65 @@ func (a *app) dispatch(ctx context.Context, args []string) int {
 	case "approve":
 		return a.approveCmd(ctx, args[1:])
 	case "list":
-		if len(args) > 1 {
-			return a.fail(errors.New("list takes no arguments"))
-		}
-		return a.list(ctx)
+		return a.listCmd(ctx, args[1:])
 	case "forget":
-		return a.forget(args[1:])
+		return a.forgetCmd(args[1:])
 	}
 	if strings.HasPrefix(args[0], "-") {
 		return a.pacmanStyle(ctx, args)
 	}
 	fmt.Fprintf(a.Stderr, "aurlock: unknown command %q\n%s", args[0], usage)
 	return exitError
+}
+
+func (a *app) installCmd(ctx context.Context, args []string) int {
+	fs := newFlagSet("install")
+	pos, err := flexflag.Parse(fs, args)
+	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			writeSubcommandUsage(a.Stdout, "aurlock install <pkg>...", "Check, prompt, build and install AUR packages.", fs)
+			return exitOK
+		}
+		return a.fail(fmt.Errorf("install: %w", err))
+	}
+	if err := a.initState(); err != nil {
+		return a.fail(err)
+	}
+	return a.install(ctx, options{}, pos)
+}
+
+func (a *app) listCmd(ctx context.Context, args []string) int {
+	fs := newFlagSet("list")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			writeSubcommandUsage(a.Stdout, "aurlock list", "Print approvals, installed AUR packages, and untracked foreign packages.", fs)
+			return exitOK
+		}
+		return a.fail(fmt.Errorf("list: %w", err))
+	}
+	if fs.NArg() > 0 {
+		return a.fail(errors.New("list takes no arguments"))
+	}
+	if err := a.initState(); err != nil {
+		return a.fail(err)
+	}
+	return a.list(ctx)
+}
+
+func (a *app) forgetCmd(args []string) int {
+	fs := newFlagSet("forget")
+	pos, err := flexflag.Parse(fs, args)
+	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			writeSubcommandUsage(a.Stdout, "aurlock forget <pkg>...", "Drop approvals by package base or package name (does not uninstall).", fs)
+			return exitOK
+		}
+		return a.fail(fmt.Errorf("forget: %w", err))
+	}
+	if err := a.initState(); err != nil {
+		return a.fail(err)
+	}
+	return a.forget(pos)
 }
 
 func (a *app) msgOut(opts options) io.Writer {
@@ -247,8 +353,14 @@ func (a *app) pacmanStyle(ctx context.Context, args []string) int {
 				pkgs = append(pkgs, arg)
 			}
 		}
+		if err := a.initState(); err != nil {
+			return a.fail(err)
+		}
 		return a.install(ctx, opts, pkgs)
 	case strings.HasPrefix(op, "-R"), strings.HasPrefix(op, "-D"):
+		if err := a.initState(); err != nil {
+			return a.fail(err)
+		}
 		if err := a.sudoPacman(ctx, args...); err != nil {
 			return a.fail(err)
 		}
@@ -463,6 +575,11 @@ func (a *app) forget(names []string) int {
 	if len(names) == 0 {
 		return a.fail(errors.New("forget: no packages given"))
 	}
+	lock, err := a.acquireApprovalsLock()
+	if err != nil {
+		return a.fail(err)
+	}
+	defer lock.Close()
 	approvals, err := store.LoadApprovals(a.paths.approved)
 	if err != nil {
 		return a.fail(err)

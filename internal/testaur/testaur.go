@@ -15,6 +15,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/grunclepug/rig/teststub"
 )
 
 type AUR struct {
@@ -132,31 +134,31 @@ func (a *AUR) Commit(base, author string, files map[string]string) string {
 	return a.git(work, "rev-parse", "HEAD")
 }
 
-// Fakes writes the fake commands into a new directory and returns it, for
-// the front of PATH. They log to state/log and keep pacman's database in
-// state/installed ("name version" lines) and state/repo (one name per
-// line). Build failures are simulated by state/fetch-fails or
-// state/build-fails, whose content becomes the output.
-func Fakes(t testing.TB, state string) string {
-	dir := t.TempDir()
-	for name, script := range scripts {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0o755); err != nil {
-			t.Fatal(err)
-		}
+// Fakes installs the fake commands into a teststub.Env, prepends its BinDir
+// to PATH via t.Setenv, and points FAKE_STATE at its StateDir. Logged commands
+// record invocations in LogPath; pacman's database lives in StateDir/installed
+// ("name version" lines) and StateDir/repo (one name per line). Build failures
+// are simulated by StateDir/fetch-fails or StateDir/build-fails, whose content
+// becomes the output.
+func Fakes(t testing.TB) *teststub.Env {
+	t.Helper()
+	stubs := teststub.New(t)
+	for name, body := range loggedScripts {
+		stubs.WriteLogged(name, body)
 	}
-	t.Setenv("FAKE_STATE", state)
-	return dir
+	for name, body := range rawScripts {
+		stubs.Write(name, body)
+	}
+	t.Setenv("FAKE_STATE", stubs.StateDir)
+	stubs.PrependPATH()
+	return stubs
 }
 
-var scripts = map[string]string{
-	"sudo": `#!/bin/sh
-echo "sudo $*" >> "$FAKE_STATE/log"
-while [ "$1" = "-n" ] || [ "$1" = "--" ]; do shift; done
+var loggedScripts = map[string]string{
+	"sudo": `while [ "$1" = "-n" ] || [ "$1" = "--" ]; do shift; done
 exec "$@"
 `,
-	"pacman": `#!/bin/sh
-s=$FAKE_STATE
-echo "pacman $*" >> "$s/log"
+	"pacman": `s=$FAKE_STATE
 touch "$s/installed" "$s/repo"
 op=$1
 shift
@@ -207,9 +209,7 @@ case "$op" in
 	exit 1 ;;
 esac
 `,
-	"bwrap": `#!/bin/sh
-s=$FAKE_STATE
-echo "bwrap $*" >> "$s/log"
+	"bwrap": `s=$FAKE_STATE
 while [ $# -gt 0 ]; do
 	case "$1" in
 	--setenv) [ "$2" = PKGDEST ] && pkgdest=$3; shift 3; continue ;;
@@ -247,17 +247,7 @@ for n in $(awk -F' = ' '/^pkgname = /{print $2}' .SRCINFO); do
 	rm -rf "$stage"
 done
 `,
-	"claude": `#!/bin/sh
-s=$FAKE_STATE
-printf '%s\n' "$@" > "$s/claude-args"
-pwd > "$s/claude-dir"
-cat > "$s/claude-prompt"
-echo "Malicious likelihood: low"
-echo "Recommendation: approve"
-`,
-	"gpg": `#!/bin/sh
-s=$FAKE_STATE
-echo "gpg $*" >> "$s/log"
+	"gpg": `s=$FAKE_STATE
 case " $* " in
 *" --list-keys "*)
 	for k; do :; done
@@ -271,7 +261,16 @@ case " $* " in
 	exit 0 ;;
 esac
 `,
-	"gpgconf": `#!/bin/sh
-echo "gpgconf $*" >> "$FAKE_STATE/log"
+	"gpgconf": "",
+}
+
+var rawScripts = map[string]string{
+	"claude": `#!/bin/sh
+s=$FAKE_STATE
+printf '%s\n' "$@" > "$s/claude-args"
+pwd > "$s/claude-dir"
+cat > "$s/claude-prompt"
+echo "Malicious likelihood: low"
+echo "Recommendation: approve"
 `,
 }

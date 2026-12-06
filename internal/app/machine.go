@@ -7,7 +7,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"io"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -17,6 +16,7 @@ import (
 	"github.com/grunclepug/aurlock/internal/check"
 	"github.com/grunclepug/aurlock/internal/prompt"
 	"github.com/grunclepug/aurlock/internal/store"
+	"github.com/grunclepug/rig/flexflag"
 )
 
 const defaultDiffMaxBytes = 256 << 10
@@ -141,18 +141,21 @@ func (a *app) writeJSON(v any) int {
 }
 
 func (a *app) upgradeCmd(ctx context.Context, args []string) int {
-	fs := flag.NewFlagSet("upgrade", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
+	fs := newFlagSet("upgrade")
 	var opts options
-	fs.BoolVar(&opts.jsonOut, "json", false, "")
-	fs.BoolVar(&opts.nonInteractive, "non-interactive", false, "")
-	fs.BoolVar(&opts.approveClean, "approve-clean", false, "")
-	fs.BoolVar(&opts.tendHelper, "tend-helper", false, "")
-	fs.StringVar(&opts.tendBin, "tend-bin", "", "")
-	fs.BoolVar(&opts.removemake, "removemake", false, "")
-	fs.StringVar(&opts.onlyBase, "only", "", "")
-	fs.StringVar(&opts.pinCommit, "commit", "", "")
+	fs.BoolVar(&opts.jsonOut, "json", false, "emit structured JSON report on stdout (progress on stderr)")
+	fs.BoolVar(&opts.nonInteractive, "non-interactive", false, "never prompt stdin; skip unapproved updates")
+	fs.BoolVar(&opts.approveClean, "approve-clean", false, "with --non-interactive, auto-approve strict offline ancestor version bumps")
+	fs.BoolVar(&opts.tendHelper, "tend-helper", false, "auto-select /usr/local/bin/tend or /usr/bin/tend for tend exec-system")
+	fs.StringVar(&opts.tendBin, "tend-bin", "", "delegate root pacman calls to allowlisted `path` (/usr/bin/tend or /usr/local/bin/tend)")
+	fs.BoolVar(&opts.removemake, "removemake", false, "remove make dependencies installed for the build")
+	fs.StringVar(&opts.onlyBase, "only", "", "restrict upgrade to one `pkgbase`")
+	fs.StringVar(&opts.pinCommit, "commit", "", "require AUR HEAD to match exact `sha` (requires --only)")
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			writeSubcommandUsage(a.Stdout, "aurlock upgrade [flags]", "Upgrade installed AUR packages with a newer AUR commit or approval.", fs)
+			return exitOK
+		}
 		return a.fail(fmt.Errorf("upgrade: %w", err))
 	}
 	if fs.NArg() > 0 {
@@ -182,19 +185,28 @@ func (a *app) upgradeCmd(ctx context.Context, args []string) int {
 		}
 		opts.tendHelper = true
 	}
+	if err := a.initState(); err != nil {
+		return a.fail(err)
+	}
 	return a.upgrade(ctx, opts)
 }
 
 func (a *app) outdatedCmd(ctx context.Context, args []string) int {
-	fs := flag.NewFlagSet("outdated", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
+	fs := newFlagSet("outdated")
 	var jsonOut bool
-	fs.BoolVar(&jsonOut, "json", false, "")
+	fs.BoolVar(&jsonOut, "json", false, "emit structured JSON report with flags and clean_bump status")
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			writeSubcommandUsage(a.Stdout, "aurlock outdated [--json]", "List installed packages whose AUR commit differs from the installed one.\nExit 1 if any (text mode), 0 if none, 2 on error.", fs)
+			return exitOK
+		}
 		return a.fail(fmt.Errorf("outdated: %w", err))
 	}
 	if fs.NArg() > 0 {
 		return a.fail(errors.New("outdated takes no positional arguments"))
+	}
+	if err := a.initState(); err != nil {
+		return a.fail(err)
 	}
 	return a.outdated(ctx, jsonOut)
 }
@@ -603,43 +615,25 @@ func (a *app) syncTargetForCommit(ctx context.Context, pkgbase, commit string) (
 	return t, head, nil
 }
 
-// parseFlexible parses flags appearing before OR after positional arguments,
-// stopping flag scanning at "--".
-func parseFlexible(fs *flag.FlagSet, args []string) ([]string, error) {
-	var pos []string
-	cur := args
-	for len(cur) > 0 {
-		if err := fs.Parse(cur); err != nil {
-			return nil, err
-		}
-		rest := fs.Args()
-		if len(rest) == 0 {
-			break
-		}
-		// If "--" stopped parsing, everything remaining is strictly positional.
-		if len(cur)-len(rest) > 0 && cur[len(cur)-len(rest)-1] == "--" {
-			pos = append(pos, rest...)
-			break
-		}
-		pos = append(pos, rest[0])
-		cur = rest[1:]
-	}
-	return pos, nil
-}
-
 func (a *app) diffCmd(ctx context.Context, args []string) int {
-	fs := flag.NewFlagSet("diff", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
+	fs := newFlagSet("diff")
 	var maxBytes int
 	var jsonOut bool
-	fs.IntVar(&maxBytes, "max-bytes", defaultDiffMaxBytes, "")
-	fs.BoolVar(&jsonOut, "json", false, "")
-	pos, err := parseFlexible(fs, args)
+	fs.IntVar(&maxBytes, "max-bytes", defaultDiffMaxBytes, "cap diff output size in `bytes`")
+	fs.BoolVar(&jsonOut, "json", false, "emit structured JSON report on stdout")
+	pos, err := flexflag.Parse(fs, args)
 	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			writeSubcommandUsage(a.Stdout, "aurlock diff [--max-bytes N] [--json] <pkgbase> <commit>", "Print the diff since the approved commit (or package files for new packages).", fs)
+			return exitOK
+		}
 		return a.fail(fmt.Errorf("diff: %w", err))
 	}
 	if len(pos) != 2 {
 		return a.fail(errors.New("usage: aurlock diff [--max-bytes N] [--json] <pkgbase> <commit>"))
+	}
+	if err := a.initState(); err != nil {
+		return a.fail(err)
 	}
 	if maxBytes <= 0 {
 		maxBytes = defaultDiffMaxBytes
@@ -725,16 +719,22 @@ func (a *app) diffCmd(ctx context.Context, args []string) int {
 }
 
 func (a *app) adviseCmd(ctx context.Context, args []string) int {
-	fs := flag.NewFlagSet("advise", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
+	fs := newFlagSet("advise")
 	var jsonOut bool
-	fs.BoolVar(&jsonOut, "json", false, "")
-	pos, err := parseFlexible(fs, args)
+	fs.BoolVar(&jsonOut, "json", false, "emit structured JSON report on stdout")
+	pos, err := flexflag.Parse(fs, args)
 	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			writeSubcommandUsage(a.Stdout, "aurlock advise [--json] <pkgbase> <commit>", "Run the configured AI reviewer non-interactively and print its advice.", fs)
+			return exitOK
+		}
 		return a.fail(fmt.Errorf("advise: %w", err))
 	}
 	if len(pos) != 2 {
 		return a.fail(errors.New("usage: aurlock advise [--json] <pkgbase> <commit>"))
+	}
+	if err := a.initState(); err != nil {
+		return a.fail(err)
 	}
 	pkgbase, commit := pos[0], pos[1]
 	t, _, err := a.syncTargetForCommit(ctx, pkgbase, commit)
@@ -773,17 +773,23 @@ func (a *app) adviseCmd(ctx context.Context, args []string) int {
 }
 
 func (a *app) approveCmd(ctx context.Context, args []string) int {
-	fs := flag.NewFlagSet("approve", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
+	fs := newFlagSet("approve")
 	var online, jsonOut bool
-	fs.BoolVar(&online, "network", false, "")
-	fs.BoolVar(&jsonOut, "json", false, "")
-	pos, err := parseFlexible(fs, args)
+	fs.BoolVar(&online, "network", false, "grant the build network access for this commit")
+	fs.BoolVar(&jsonOut, "json", false, "emit structured JSON report on stdout")
+	pos, err := flexflag.Parse(fs, args)
 	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			writeSubcommandUsage(a.Stdout, "aurlock approve [--network] [--json] <pkgbase> <commit>", "Verify AUR HEAD matches <commit> and record the approval atomically.", fs)
+			return exitOK
+		}
 		return a.fail(fmt.Errorf("approve: %w", err))
 	}
 	if len(pos) != 2 {
 		return a.fail(errors.New("usage: aurlock approve [--network] [--json] <pkgbase> <commit>"))
+	}
+	if err := a.initState(); err != nil {
+		return a.fail(err)
 	}
 	pkgbase, commit := pos[0], pos[1]
 	t, head, err := a.syncTargetForCommit(ctx, pkgbase, commit)

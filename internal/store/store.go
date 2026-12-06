@@ -17,6 +17,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	"github.com/grunclepug/rig/atomicfile"
 )
 
 type Table struct {
@@ -124,36 +126,12 @@ func (t *Table) save(path string) error {
 	} else if err != nil {
 		return err
 	}
-	dir := filepath.Dir(real)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
-	f, err := os.CreateTemp(dir, "."+filepath.Base(real)+".aurlock-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(f.Name())
 	var buf bytes.Buffer
 	for _, l := range t.lines {
 		buf.WriteString(l)
 		buf.WriteByte('\n')
 	}
-	if _, err := f.Write(buf.Bytes()); err != nil {
-		f.Close()
-		return err
-	}
-	if err := f.Chmod(0o644); err != nil {
-		f.Close()
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		f.Close()
-		return err
-	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-	return os.Rename(f.Name(), real)
+	return atomicfile.Write(real, buf.Bytes(), 0o644)
 }
 
 // ConflictFiles lists the Syncthing conflict copies next to the real file
