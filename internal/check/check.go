@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"maps"
 	"path"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -16,6 +17,8 @@ import (
 	"github.com/grunclepug/aurlock/internal/aur"
 	"github.com/grunclepug/aurlock/internal/srcinfo"
 )
+
+var verifyFuncRe = regexp.MustCompile(`(?m)(?:^|[^\w-])(?:(?:function[ \t]+)?verify[ \t]*\([ \t]*\)|function[ \t]+verify(?:[ \t({]|\r?$))`)
 
 // Group is how flags are shown: who changed, where it downloads from, and
 // what runs.
@@ -362,12 +365,85 @@ func what(in *Input, r *Result, pb []line) {
 		}
 		commandFlags(in, r, f, data)
 	}
+	verifyFuncFlags(in, r, pb)
+	heredocDelimFlags(in, r, files)
 	binaryFlags(in, r, files)
 
 	extraFiles(in, r, installs)
 
 	if in.Network {
 		r.Flags = append(r.Flags, NetworkFlag())
+	}
+}
+
+func verifyFuncFlags(in *Input, r *Result, pb []line) {
+	only := considered(in, "PKGBUILD")
+	for _, l := range pb {
+		if only != nil && !only[l.Num] {
+			continue
+		}
+		if verifyFuncRe.MatchString(l.Code) || l.Func == "verify" {
+			r.flag(What, "PKGBUILD:"+strconv.Itoa(l.Num), "verify() runs during source verification (with network)")
+			return
+		}
+	}
+	if !in.Update() {
+		if HasVerifyFunc(in.New.Files["PKGBUILD"]) {
+			r.flag(What, "PKGBUILD", "verify() runs during source verification (with network)")
+		}
+		return
+	}
+	// On updates, also catch deletion-only edits inside an existing verify()
+	// body and newly added or edited backslash-newline split verify() definitions.
+	newHasVerify := HasVerifyFunc(in.New.Files["PKGBUILD"])
+	if !newHasVerify {
+		return
+	}
+	oldHasVerify := HasVerifyFunc(in.Old.Files["PKGBUILD"])
+	if !oldHasVerify {
+		r.flag(What, "PKGBUILD", "verify() runs during source verification (with network)")
+		return
+	}
+	d, hasDiff := in.Diffs["PKGBUILD"]
+	if hasDiff && (hasSplitVerifyFunc(in.Old.Files["PKGBUILD"]) || hasSplitVerifyFunc(in.New.Files["PKGBUILD"])) && (len(d.Added) > 0 || len(d.Removed) > 0) {
+		// Split verify() (e.g. ver\<newline>ify()) cannot be line-tracked by scan();
+		// fail closed on any PKGBUILD edit while a split definition is present.
+		r.flag(What, "PKGBUILD", "verify() runs during source verification (with network)")
+		return
+	}
+	if hasDiff && len(d.Removed) > 0 {
+		removed := map[int]bool{}
+		for _, c := range d.Removed {
+			removed[c.Num] = true
+		}
+		for _, l := range scan(string(in.Old.Files["PKGBUILD"])) {
+			if removed[l.Num] && (verifyFuncRe.MatchString(l.Code) || l.Func == "verify") {
+				r.flag(What, "PKGBUILD:"+strconv.Itoa(l.Num)+" (approved)", "verify() runs during source verification (with network)")
+				return
+			}
+		}
+	}
+}
+
+func heredocDelimFlags(in *Input, r *Result, scannedFiles []string) {
+	for _, f := range scannedFiles {
+		data, ok := in.New.Files[f]
+		if !ok {
+			continue
+		}
+		newLine := FirstSuspiciousHeredocLine(data)
+		if newLine == 0 {
+			continue
+		}
+		if !in.Update() {
+			r.flag(What, f+":"+strconv.Itoa(newLine), "unsupported or backslash-terminated heredoc delimiter")
+			continue
+		}
+		oldLine := FirstSuspiciousHeredocLine(in.Old.Files[f])
+		d := in.Diffs[f]
+		if oldLine == 0 || len(d.Added) > 0 || len(d.Removed) > 0 {
+			r.flag(What, f+":"+strconv.Itoa(newLine), "unsupported or backslash-terminated heredoc delimiter")
+		}
 	}
 }
 

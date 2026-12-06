@@ -267,14 +267,15 @@ func (a *app) process(ctx context.Context, opts options, targets []*target, upgr
 var errNeedsReview = errors.New("needs review")
 
 type evalResult struct {
-	ap         store.Approval
-	approved   bool
-	update     bool
-	isAncestor bool
-	input      check.Input
-	flags      []check.Flag
-	notes      []string
-	cleanBump  bool
+	ap              store.Approval
+	approved        bool
+	update          bool
+	isAncestor      bool
+	input           check.Input
+	flags           []check.Flag
+	notes           []string
+	cleanBump       bool
+	cleanBumpReason string
 }
 
 func (t *target) addInstalledVersion(vers ...string) {
@@ -306,25 +307,33 @@ func (a *app) evaluateTarget(ctx context.Context, t *target, approvals *store.Ap
 	result := check.Run(in)
 	flags := append(extra, result.Flags...)
 	newVer := t.snap.SRCINFO.Version()
-	clean := check.IsCleanBump(in, flags, isAncestor, ap.Online) &&
-		(t.oldVersion == "" || check.VerCmp(newVer, t.oldVersion) > 0)
+	clean, reason := check.CheckCleanBump(in, flags, isAncestor, ap.Online)
+	if clean && t.oldVersion != "" && check.VerCmp(newVer, t.oldVersion) <= 0 {
+		clean = false
+		reason = "candidate version is not newer than installed version"
+	}
 	if clean {
 		for _, v := range t.installedVersions {
 			if v != "" && check.VerCmp(newVer, v) <= 0 {
 				clean = false
+				reason = "candidate version is not newer than installed version"
 				break
 			}
 		}
 	}
+	if clean || len(flags) > 0 {
+		reason = ""
+	}
 	return evalResult{
-		ap:         ap,
-		approved:   approved,
-		update:     update,
-		isAncestor: isAncestor,
-		input:      in,
-		flags:      flags,
-		notes:      result.Notes,
-		cleanBump:  clean,
+		ap:              ap,
+		approved:        approved,
+		update:          update,
+		isAncestor:      isAncestor,
+		input:           in,
+		flags:           flags,
+		notes:           result.Notes,
+		cleanBump:       clean,
+		cleanBumpReason: reason,
 	}, nil
 }
 
@@ -432,15 +441,16 @@ func (a *app) review(ctx context.Context, opts options, t *target, upgrade bool)
 			oldVer = ev.ap.Version
 		}
 		pend := &pendingApprovalJSON{
-			PkgBase:    t.base,
-			Names:      t.names,
-			OldVersion: oldVer,
-			NewVersion: version,
-			Commit:     t.head,
-			Maintainer: t.rpc.Maintainer,
-			Flags:      flagsToJSON(ev.flags),
-			Notes:      ev.notes,
-			CleanBump:  ev.cleanBump,
+			PkgBase:         t.base,
+			Names:           t.names,
+			OldVersion:      oldVer,
+			NewVersion:      version,
+			Commit:          t.head,
+			Maintainer:      t.rpc.Maintainer,
+			Flags:           flagsToJSON(ev.flags),
+			Notes:           ev.notes,
+			CleanBump:       ev.cleanBump,
+			CleanBumpReason: ev.cleanBumpReason,
 		}
 		return false, pend, fmt.Errorf("%w: run aurlock install %s", errNeedsReview, t.label())
 	}

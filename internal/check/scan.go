@@ -18,7 +18,7 @@ type line struct {
 }
 
 var (
-	funcRe  = regexp.MustCompile(`^(?:function\s+)?([A-Za-z_][\w-]*)\s*\(\s*\)`)
+	funcRe  = regexp.MustCompile(`^(?:function[ \t]+([A-Za-z_][\w-]*)(?:[ \t]*\([ \t]*\)|[ \t]+\{|[ \t]*$)|([A-Za-z_][\w-]*)[ \t]*\([ \t]*\))`)
 	arrayRe = regexp.MustCompile(`^([A-Za-z_]\w*)\+?=\(`)
 	varRe   = regexp.MustCompile(`^([A-Za-z_]\w*)\+?=`)
 )
@@ -48,7 +48,11 @@ func scan(text string) []line {
 				continue
 			}
 			if m := funcRe.FindStringSubmatch(trimmed); m != nil {
-				fn, fnOpen, brace = m[1], false, 0
+				name := m[1]
+				if name == "" {
+					name = m[2]
+				}
+				fn, fnOpen, brace = name, false, 0
 			} else if m := arrayRe.FindStringSubmatch(trimmed); m != nil {
 				array, paren = m[1], 0
 			} else if m := varRe.FindStringSubmatch(trimmed); m != nil {
@@ -163,7 +167,7 @@ const (
 
 var commands = func() []command {
 	var cs []command
-	for _, w := range []string{"curl", "wget", "npm", "npx", "bun", "bunx", "pnpm", "yarn", "pip", "pip3", "base64", "eval", "nc", "ncat", "socat"} {
+	for _, w := range []string{"curl", "wget", "npm", "npx", "bun", "bunx", "pnpm", "yarn", "pip", "pip3", "base64", "eval", "nc", "ncat", "socat", "mapfile", "readarray"} {
 		cs = append(cs, command{w, regexp.MustCompile(pre + regexp.QuoteMeta(w) + post)})
 	}
 	cs = append(cs,
@@ -171,6 +175,9 @@ var commands = func() []command {
 		command{"cargo install", regexp.MustCompile(pre + `cargo\s+install` + post)},
 		command{"go install", regexp.MustCompile(pre + `go\s+install` + post)},
 		command{"git clone", regexp.MustCompile(pre + `git\s+(?:[^;&|\s]+\s+)*?clone` + post)},
+		command{"declare -n", regexp.MustCompile(pre + `(?:declare|typeset|local)(?:\s+[-+][A-Za-z]+)*\s+-[A-Za-z]*n[A-Za-z]*` + post)},
+		command{"printf -v", regexp.MustCompile(pre + `printf\s+-v(?:[A-Za-z_]\w*|[\s;&|)` + "`" + `}"']|$)`)},
+		command{"read -a", regexp.MustCompile(pre + `read\s+(?:-[A-Za-z]+\s+)*-[A-Za-z]*a(?:[A-Za-z_]\w*|[\s;&|)` + "`" + `}"']|$)`)},
 		command{"pipe into a shell", regexp.MustCompile(`\|\s*(?:sudo\s+)?(?:(?:/usr)?/bin/)?(?:ba|z|da|k)?sh` + post)},
 		command{"/dev/tcp", regexp.MustCompile(`/dev/(?:tcp|udp)/`)},
 	)

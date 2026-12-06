@@ -47,15 +47,16 @@ type upgradedPkgJSON struct {
 }
 
 type pendingApprovalJSON struct {
-	PkgBase    string     `json:"pkgbase"`
-	Names      []string   `json:"names"`
-	OldVersion string     `json:"old_version,omitempty"`
-	NewVersion string     `json:"new_version"`
-	Commit     string     `json:"commit"`
-	Maintainer string     `json:"maintainer,omitempty"`
-	Flags      []flagJSON `json:"flags,omitempty"`
-	Notes      []string   `json:"notes,omitempty"`
-	CleanBump  bool       `json:"clean_bump"`
+	PkgBase         string     `json:"pkgbase"`
+	Names           []string   `json:"names"`
+	OldVersion      string     `json:"old_version,omitempty"`
+	NewVersion      string     `json:"new_version"`
+	Commit          string     `json:"commit"`
+	Maintainer      string     `json:"maintainer,omitempty"`
+	Flags           []flagJSON `json:"flags,omitempty"`
+	Notes           []string   `json:"notes,omitempty"`
+	CleanBump       bool       `json:"clean_bump"`
+	CleanBumpReason string     `json:"clean_bump_reason,omitempty"`
 }
 
 type upgradeFailureJSON struct {
@@ -86,6 +87,7 @@ type outdatedPkgJSON struct {
 	Flags           []flagJSON `json:"flags,omitempty"`
 	Notes           []string   `json:"notes,omitempty"`
 	CleanBump       bool       `json:"clean_bump"`
+	CleanBumpReason string     `json:"clean_bump_reason,omitempty"`
 }
 
 type outdatedJSONReport struct {
@@ -95,21 +97,22 @@ type outdatedJSONReport struct {
 }
 
 type diffJSONReport struct {
-	SchemaVersion int        `json:"schema_version"`
-	PkgBase       string     `json:"pkgbase"`
-	Commit        string     `json:"commit"`
-	Head          string     `json:"head"`
-	IsHead        bool       `json:"is_head"`
-	OldVersion    string     `json:"old_version,omitempty"`
-	NewVersion    string     `json:"new_version"`
-	Maintainer    string     `json:"maintainer,omitempty"`
-	OldMaintainer string     `json:"old_maintainer,omitempty"`
-	Approved      bool       `json:"approved"`
-	Flags         []flagJSON `json:"flags,omitempty"`
-	Notes         []string   `json:"notes,omitempty"`
-	CleanBump     bool       `json:"clean_bump"`
-	Diff          string     `json:"diff"`
-	Truncated     bool       `json:"truncated"`
+	SchemaVersion   int        `json:"schema_version"`
+	PkgBase         string     `json:"pkgbase"`
+	Commit          string     `json:"commit"`
+	Head            string     `json:"head"`
+	IsHead          bool       `json:"is_head"`
+	OldVersion      string     `json:"old_version,omitempty"`
+	NewVersion      string     `json:"new_version"`
+	Maintainer      string     `json:"maintainer,omitempty"`
+	OldMaintainer   string     `json:"old_maintainer,omitempty"`
+	Approved        bool       `json:"approved"`
+	Flags           []flagJSON `json:"flags,omitempty"`
+	Notes           []string   `json:"notes,omitempty"`
+	CleanBump       bool       `json:"clean_bump"`
+	CleanBumpReason string     `json:"clean_bump_reason,omitempty"`
+	Diff            string     `json:"diff"`
+	Truncated       bool       `json:"truncated"`
 }
 
 type adviseJSONReport struct {
@@ -547,6 +550,7 @@ func (a *app) outdated(ctx context.Context, jsonOut bool) int {
 						item.Flags = flagsToJSON(ev.flags)
 						item.Notes = ev.notes
 						item.CleanBump = ev.cleanBump
+						item.CleanBumpReason = ev.cleanBumpReason
 					}
 					items[idx] = item
 					include[idx] = true
@@ -696,20 +700,26 @@ func (a *app) diffCmd(ctx context.Context, args []string) int {
 		fmt.Fprint(a.Stdout, diffText)
 		return exitOK
 	}
+	approvedAtCommit := ev.approved && ev.ap.Commit == commit
+	cleanReason := ev.cleanBumpReason
+	if approvedAtCommit {
+		cleanReason = ""
+	}
 	rep := diffJSONReport{
-		SchemaVersion: 1,
-		PkgBase:       t.base,
-		Commit:        commit,
-		Head:          head,
-		IsHead:        commit == head,
-		NewVersion:    t.snap.SRCINFO.Version(),
-		Maintainer:    t.rpc.Maintainer,
-		Approved:      ev.approved && ev.ap.Commit == commit,
-		Flags:         flagsToJSON(ev.flags),
-		Notes:         ev.notes,
-		CleanBump:     ev.cleanBump,
-		Diff:          diffText,
-		Truncated:     truncated,
+		SchemaVersion:   1,
+		PkgBase:         t.base,
+		Commit:          commit,
+		Head:            head,
+		IsHead:          commit == head,
+		NewVersion:      t.snap.SRCINFO.Version(),
+		Maintainer:      t.rpc.Maintainer,
+		Approved:        approvedAtCommit,
+		Flags:           flagsToJSON(ev.flags),
+		Notes:           ev.notes,
+		CleanBump:       ev.cleanBump,
+		CleanBumpReason: cleanReason,
+		Diff:            diffText,
+		Truncated:       truncated,
 	}
 	if ev.update {
 		rep.OldVersion = ev.ap.Version

@@ -496,6 +496,9 @@ func TestApproveCleanRejectsDowngradeAgainstInstalledVersion(t *testing.T) {
 	if len(outRep.Packages) != 1 || outRep.Packages[0].CleanBump {
 		t.Fatalf("expected outdated --json clean_bump=false when live pacman version exceeds candidate, got %+v", outRep.Packages)
 	}
+	if !strings.Contains(outRep.Packages[0].CleanBumpReason, "installed version") {
+		t.Fatalf("expected clean_bump_reason explaining installed version mismatch, got %q", outRep.Packages[0].CleanBumpReason)
+	}
 	code, out, stderr = h2.run("", false, "upgrade", "--json", "--non-interactive", "--approve-clean")
 	if code != 0 {
 		t.Fatalf("upgrade exited %d stderr=%s", code, stderr)
@@ -503,8 +506,8 @@ func TestApproveCleanRejectsDowngradeAgainstInstalledVersion(t *testing.T) {
 	if err := json.Unmarshal([]byte(out), &upRep); err != nil {
 		t.Fatalf("unmarshal upgrade: %v\n%s", err, out)
 	}
-	if len(upRep.AutoApproved) != 0 || len(upRep.NeedsApproval) != 1 {
-		t.Fatalf("expected live pacman downgrade to skip auto-approve, got %+v", upRep)
+	if len(upRep.AutoApproved) != 0 || len(upRep.NeedsApproval) != 1 || !strings.Contains(upRep.NeedsApproval[0].CleanBumpReason, "installed version") {
+		t.Fatalf("expected live pacman downgrade to skip auto-approve with reason, got %+v", upRep)
 	}
 }
 
