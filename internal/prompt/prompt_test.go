@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/grunclepug/aurlock/internal/check"
+	"github.com/grunclepug/rig/teststub"
 )
 
 func ask(t *testing.T, input string, r Review) (Decision, string) {
@@ -214,7 +215,7 @@ func TestAdvise(t *testing.T) {
 	if _, err := Advise(context.Background(), "sleep 5", "x"); err == nil || err.Error() != "no answer within 200ms" {
 		t.Errorf("timeout: %v", err)
 	}
-	t.Setenv("PATH", dir)
+	teststub.New(t).IsolatePATH()
 	if _, err := Advise(context.Background(), "", "x"); err == nil || !strings.Contains(err.Error(), "claude not found") {
 		t.Errorf("missing claude: %v", err)
 	}

@@ -125,8 +125,7 @@ func TestArgsRustup(t *testing.T) {
 }
 
 func TestBuild(t *testing.T) {
-	state := t.TempDir()
-	t.Setenv("PATH", testaur.Fakes(t, state)+":"+os.Getenv("PATH"))
+	stubs := testaur.Fakes(t)
 	cfg := testConfig(t)
 	if err := Reset(cfg.Dirs); err != nil {
 		t.Fatal(err)
@@ -144,8 +143,8 @@ func TestBuild(t *testing.T) {
 	if err != nil || len(got) != 2 || got["foo-docs"] != filepath.Join(cfg.PkgDest, "foo-docs-1.2-3-x86_64.pkg.tar.zst") {
 		t.Errorf("packages = %v %v", got, err)
 	}
-	makepkg, _ := os.ReadFile(filepath.Join(state, "makepkg"))
-	if string(makepkg) != "makepkg --verifysource --noconfirm\nmakepkg --holdver --noconfirm\n" {
+	makepkg := stubs.ReadFile("makepkg")
+	if makepkg != "makepkg --verifysource --noconfirm\nmakepkg --holdver --noconfirm\n" {
 		t.Errorf("makepkg runs:\n%s", makepkg)
 	}
 
@@ -153,7 +152,7 @@ func TestBuild(t *testing.T) {
 		"npm ERR! getaddrinfo EAI_AGAIN registry.npmjs.org\n",
 		"  [6] Could not resolve hostname (Could not resolve host: index.crates.io)\n",
 	} {
-		os.WriteFile(filepath.Join(state, "build-fails"), []byte(out), 0o644)
+		stubs.WriteFile("build-fails", out)
 		err := Build(ctx, cfg)
 		if nn, ok := errors.AsType[*NeedsNetwork](err); !ok || !errors.Is(err, ErrNeedsNetwork) || nn.Log != out {
 			t.Errorf("offline network failure %q: %v", out, err)
@@ -164,7 +163,7 @@ func TestBuild(t *testing.T) {
 		t.Errorf("online failure: %v", err)
 	}
 	cfg.Online = false
-	os.WriteFile(filepath.Join(state, "build-fails"), []byte("error: undefined reference to foo\n"), 0o644)
+	stubs.WriteFile("build-fails", "error: undefined reference to foo\n")
 	if err := Build(ctx, cfg); err == nil || errors.Is(err, ErrNeedsNetwork) {
 		t.Errorf("plain failure: %v", err)
 	}
@@ -211,21 +210,24 @@ func TestPackages(t *testing.T) {
 }
 
 func TestImportKeys(t *testing.T) {
-	state := t.TempDir()
-	t.Setenv("PATH", testaur.Fakes(t, state)+":"+os.Getenv("PATH"))
+	stubs := testaur.Fakes(t)
+	kr := t.TempDir()
 	have := "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
 	need := "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
-	os.WriteFile(filepath.Join(state, "keys"), []byte(have+"\n"), 0o644)
+	stubs.WriteFile("keys", have+"\n")
 	ctx := context.Background()
-	if err := ImportKeys(ctx, "/kr", []string{have, need}, io.Discard); err != nil {
+	if err := ImportKeys(ctx, kr, []string{have, need}, io.Discard); err != nil {
 		t.Fatal(err)
 	}
-	log, _ := os.ReadFile(filepath.Join(state, "log"))
-	if !strings.Contains(string(log), "gpg --homedir /kr --batch --keyserver hkps://keyserver.ubuntu.com --recv-keys "+need+"\n") ||
-		strings.Contains(string(log), "--recv-keys "+have) {
+	log := strings.Join(stubs.Calls(), "\n") + "\n"
+	if !strings.Contains(log, "gpg --homedir "+kr+" --batch --keyserver hkps://keyserver.ubuntu.com --recv-keys "+need+"\n") ||
+		strings.Contains(log, "--recv-keys "+have) {
 		t.Errorf("log:\n%s", log)
 	}
-	if err := ImportKeys(ctx, "/kr", []string{"DEADBEEF"}, io.Discard); err == nil {
+	if data, err := os.ReadFile(filepath.Join(kr, "pubring.kbx")); err != nil || string(data) != need+"\n" {
+		t.Errorf("pubring.kbx = %q, %v", data, err)
+	}
+	if err := ImportKeys(ctx, kr, []string{"DEADBEEF"}, io.Discard); err == nil {
 		t.Error("short key id accepted")
 	}
 }

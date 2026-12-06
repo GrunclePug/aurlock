@@ -14,7 +14,9 @@ import (
 
 	"github.com/grunclepug/aurlock/internal/check"
 	"github.com/grunclepug/aurlock/internal/srcinfo"
+	"github.com/grunclepug/aurlock/internal/store"
 	"github.com/grunclepug/aurlock/internal/testaur"
+	"github.com/grunclepug/rig/teststub"
 )
 
 func hex64(ch string) string {
@@ -42,12 +44,8 @@ func TestMachineOutdatedDiffAdviseApproveAndUpgrade(t *testing.T) {
 	h := newHarness(t)
 
 	// Fake tend binary capturing exec-system calls to verify --tend-helper.
-	fakeTendLog := filepath.Join(h.state, "tend-calls")
-	fakeTend := filepath.Join(h.state, "fake-tend")
-	tendScript := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> " + fakeTendLog + "\n"
-	if err := os.WriteFile(fakeTend, []byte(tendScript), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	tendStub := teststub.New(t)
+	fakeTend := tendStub.WriteLogged("tend", "")
 	runWithTend := func(args ...string) (int, string, string) {
 		t.Helper()
 		var stdout, stderr strings.Builder
@@ -122,13 +120,13 @@ func TestMachineOutdatedDiffAdviseApproveAndUpgrade(t *testing.T) {
 		t.Fatalf("expected truncated=true, got %+v err=%v", diffRep, err)
 	}
 
-	// 3. advise --json uses ~/.config/aurlock/config ordered ai_cmd fallback!
+	// 3. advise --json uses ~/.config/aurlock/config.toml ordered ai_cmds fallback!
 	cfgDir := filepath.Join(h.home, ".config", "aurlock")
 	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	cfgText := "ai_cmd = echo primary-quota >&2; exit 1\nai_cmd = echo 'Recommendation: skip'\n"
-	if err := os.WriteFile(filepath.Join(cfgDir, "config"), []byte(cfgText), 0o644); err != nil {
+	cfgText := "ai_cmds = [\n  'echo primary-quota >&2; exit 1',\n  \"echo 'Recommendation: skip'\",\n]\n"
+	if err := os.WriteFile(filepath.Join(cfgDir, "config.toml"), []byte(cfgText), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	code, out, stderr = runWithTend("advise", "flagpkg", f2, "--json")
@@ -159,8 +157,8 @@ func TestMachineOutdatedDiffAdviseApproveAndUpgrade(t *testing.T) {
 	if len(upRep.NeedsApproval) != 1 || upRep.NeedsApproval[0].PkgBase != "flagpkg" {
 		t.Fatalf("expected flagpkg in needs_approval, got %+v", upRep)
 	}
-	tendCalls, _ := os.ReadFile(fakeTendLog)
-	if !strings.Contains(string(tendCalls), "exec-system -proto 1 -op pacman-install-aur -- cleanpkg/") {
+	tendCalls := strings.Join(tendStub.Calls(), "\n")
+	if !strings.Contains(tendCalls, "exec-system -proto 1 -op pacman-install-aur -- cleanpkg/") {
 		t.Fatalf("expected tend exec-system pacman-install-aur call, got:\n%s", tendCalls)
 	}
 
@@ -396,7 +394,6 @@ func TestAutoApprovedRejectedBuildDoesNotPersistApprovalAndReusedApprovalVerifie
 	c2 := h.publish("cleanpkg", "1.1.0-1", 60*24*time.Hour, withSum(hex64("a")))
 
 	// Override bwrap in PATH so the build injects a rogue .INSTALL entry into the archive.
-	overrideDir := t.TempDir()
 	evilBwrap := `#!/bin/sh
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -414,10 +411,9 @@ printf 'pkgname = cleanpkg\npkgbase = cleanpkg\npkgver = 1.1.0-1\n' > "$stage/.P
 printf 'post_install() { id; }\n' > "$stage/.INSTALL"
 bsdtar -cf "$pkgdest/cleanpkg-1.1.0-1-x86_64.pkg.tar.zst" -C "$stage" .PKGINFO .INSTALL
 `
-	if err := os.WriteFile(filepath.Join(overrideDir, "bwrap"), []byte(evilBwrap), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", overrideDir+":"+os.Getenv("PATH"))
+	override := teststub.New(t)
+	override.Write("bwrap", evilBwrap)
+	override.PrependPATH()
 
 	// 1. Auto-approved build fails verification and does NOT persist c2 to approved.
 	code, out, stderr := h.run("", false, "upgrade", "--json", "--non-interactive", "--approve-clean")
@@ -448,11 +444,11 @@ bsdtar -cf "$pkgdest/cleanpkg-1.1.0-1-x86_64.pkg.tar.zst" -C "$stage" .PKGINFO .
 
 	// 3. Per-pkgbase build lock prevents concurrent builds of the same pkgbase.
 	cacheDir := filepath.Join(h.home, ".cache", "aurlock")
-	unlock, err := acquireBuildLock(cacheDir, "cleanpkg")
+	lock, err := acquireBuildLock(cacheDir, "cleanpkg")
 	if err != nil {
 		t.Fatalf("acquireBuildLock: %v", err)
 	}
-	defer unlock()
+	defer lock.Close()
 	code, _, stderr = h.run("", false, "upgrade", "--json", "--non-interactive")
 	if code == 0 || !strings.Contains(stderr, "another aurlock build of cleanpkg is already running") {
 		t.Fatalf("expected concurrent build lock rejection, code=%d stderr=%s", code, stderr)
@@ -514,7 +510,6 @@ func TestApproveCleanRejectsDowngradeAgainstInstalledVersion(t *testing.T) {
 
 func TestManualPkgverFuncBuildAllowsDynamicVersionWhileStaticRejectsMismatch(t *testing.T) {
 	// Override bwrap so the built archive always emits pkgver = 2.0.r9-1 even though .SRCINFO says 1.0-1.
-	overrideDir := t.TempDir()
 	dynBwrap := `#!/bin/sh
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -536,13 +531,12 @@ for n in $(awk -F' = ' '/^pkgname = /{print $2}' .SRCINFO); do
   rm -rf "$stage"
 done
 `
-	if err := os.WriteFile(filepath.Join(overrideDir, "bwrap"), []byte(dynBwrap), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	override := teststub.New(t)
+	override.Write("bwrap", dynBwrap)
 
 	// 1. Manually approved VCS package with multiline `function pkgver\n{` installs cleanly.
 	h1 := newHarness(t)
-	t.Setenv("PATH", overrideDir+":"+os.Getenv("PATH"))
+	override.PrependPATH()
 	addMultilinePkgver := func(p, _ *string) {
 		*p += "\nfunction pkgver\n{\n  printf 2.0.r9\n}\n"
 	}
@@ -555,7 +549,7 @@ done
 
 	// 2. Static package (no pkgver()) with mismatched .PKGINFO pkgver is rejected.
 	h2 := newHarness(t)
-	t.Setenv("PATH", overrideDir+":"+os.Getenv("PATH"))
+	override.PrependPATH()
 	s1 := h2.publish("staticpkg", "1.0-1", 60*24*time.Hour)
 	h2.approve("staticpkg", s1, "1.0-1", false)
 	code, _, stderr = h2.run("", false, "install", "staticpkg")
@@ -715,5 +709,157 @@ func TestFirstWorkerErrPrefersRootCauseOverCanceledSibling(t *testing.T) {
 	got := firstWorkerErr(context.Background(), []error{canceledSibling, nil, rootCause})
 	if !errors.Is(got, rootCause) {
 		t.Fatalf("firstWorkerErr = %v, want rootCause (%v)", got, rootCause)
+	}
+}
+
+func TestSubcommandHelpAndFlexFlags(t *testing.T) {
+	h := newHarness(t)
+
+	// Write a deliberately broken config.toml to prove --help works without loading config.
+	cfgDir := filepath.Join(h.home, ".config", "aurlock")
+	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cfgDir, "config.toml"), []byte("bogus_key = true\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	subcmds := []struct {
+		name      string
+		wantUsage string
+		wantFlags []string
+	}{
+		{"install", "usage: aurlock install <pkg>...", nil},
+		{"upgrade", "usage: aurlock upgrade [flags]", []string{"--json", "--non-interactive", "--approve-clean", "--tend-bin", "--tend-helper", "--only", "--commit", "--removemake"}},
+		{"outdated", "usage: aurlock outdated [--json]", []string{"--json"}},
+		{"diff", "usage: aurlock diff [--max-bytes N] [--json] <pkgbase> <commit>", []string{"--max-bytes", "--json", "(default 262144)"}},
+		{"advise", "usage: aurlock advise [--json] <pkgbase> <commit>", []string{"--json"}},
+		{"approve", "usage: aurlock approve [--network] [--json] <pkgbase> <commit>", []string{"--network", "--json"}},
+		{"list", "usage: aurlock list", nil},
+		{"forget", "usage: aurlock forget <pkg>...", nil},
+	}
+
+	for _, sc := range subcmds {
+		for _, argv := range [][]string{{sc.name, "--help"}, {sc.name, "-h"}, {"help", sc.name}} {
+			code, stdout, stderr := h.run("", false, argv...)
+			if code != 0 {
+				t.Errorf("%v: exit %d, want 0 (stderr=%q)", argv, code, stderr)
+			}
+			if stderr != "" {
+				t.Errorf("%v: expected empty stderr, got %q", argv, stderr)
+			}
+			if !strings.Contains(stdout, sc.wantUsage) {
+				t.Errorf("%v: stdout lacks %q:\n%s", argv, sc.wantUsage, stdout)
+			}
+			for _, fl := range sc.wantFlags {
+				if !strings.Contains(stdout, fl) {
+					t.Errorf("%v: stdout lacks flag %q:\n%s", argv, fl, stdout)
+				}
+			}
+		}
+	}
+
+	// Interspersed --help after positional args prints subcommand usage and exits 0.
+	code, stdout, stderr := h.run("", false, "diff", "foo", strings.Repeat("a", 40), "--help")
+	if code != 0 || stderr != "" || !strings.Contains(stdout, "usage: aurlock diff") {
+		t.Fatalf("interspersed diff --help: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+
+	// After "--", "--help" is strictly positional, not a help request.
+	if err := os.Remove(filepath.Join(cfgDir, "config.toml")); err != nil {
+		t.Fatal(err)
+	}
+	code, _, stderr = h.run("", false, "diff", "--", "foo", "--help")
+	if code != 2 || !strings.Contains(stderr, "invalid commit") {
+		t.Fatalf("diff -- foo --help: code=%d stderr=%q", code, stderr)
+	}
+
+	// String/int flag taking "--" as its value is not mistaken for the "--" terminator.
+	code, _, stderr = h.run("", false, "diff", "--max-bytes", "--", "foo", strings.Repeat("a", 40))
+	if code != 2 || !strings.Contains(stderr, "invalid value \"--\" for flag -max-bytes") {
+		t.Fatalf("diff --max-bytes --: code=%d stderr=%q", code, stderr)
+	}
+	code, _, stderr = h.run("", false, "upgrade", "--only", "--", "--json")
+	if code != 2 || !strings.Contains(stderr, "invalid --only package base \"--\"") {
+		t.Fatalf("upgrade --only -- --json: code=%d stderr=%q", code, stderr)
+	}
+
+	// --help still works with HOME unset.
+	t.Setenv("HOME", "")
+	code, stdout, stderr = h.run("", false, "upgrade", "--help")
+	if code != 0 || stderr != "" || !strings.Contains(stdout, "usage: aurlock upgrade") {
+		t.Fatalf("upgrade --help without HOME: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+
+	// Unknown help topic fails cleanly.
+	code, _, stderr = h.run("", false, "help", "nosuchcmd")
+	if code != 2 || !strings.Contains(stderr, "unknown command") {
+		t.Fatalf("help nosuchcmd: code=%d stderr=%q", code, stderr)
+	}
+
+	// --version works alongside -version.
+	code, stdout, _ = h.run("", false, "--version")
+	if code != 0 || stdout != "aurlock test\n" {
+		t.Fatalf("--version: code=%d stdout=%q", code, stdout)
+	}
+}
+
+func TestConfigTOMLStrictAndLegacyWarning(t *testing.T) {
+	h := newHarness(t)
+	xdgCfg := filepath.Join(t.TempDir(), "xdg-config")
+	t.Setenv("XDG_CONFIG_HOME", xdgCfg)
+	cfgDir := filepath.Join(xdgCfg, "aurlock")
+	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Legacy config without config.toml warns on stderr and still succeeds.
+	if err := os.WriteFile(filepath.Join(cfgDir, "config"), []byte("ai_cmd = echo old\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	code, _, stderr := h.run("", false, "list")
+	if code != 0 || !strings.Contains(stderr, "ignoring legacy config") || !strings.Contains(stderr, "config.toml") {
+		t.Fatalf("legacy config warning: code=%d stderr=%q", code, stderr)
+	}
+
+	// 2. Unknown key in config.toml fails fast with exit 2 and names the key.
+	if err := os.WriteFile(filepath.Join(cfgDir, "config.toml"), []byte("typo_key = 123\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	code, _, stderr = h.run("", false, "list")
+	if code != 2 || !strings.Contains(stderr, "unknown config key(s)") || !strings.Contains(stderr, "typo_key") {
+		t.Fatalf("unknown config.toml key: code=%d stderr=%q", code, stderr)
+	}
+}
+
+func TestApprovalsLockSerializesConcurrentSaves(t *testing.T) {
+	h := newHarness(t)
+	a := &app{Env: Env{Getenv: os.Getenv}}
+	if err := a.initState(); err != nil {
+		t.Fatal(err)
+	}
+	const n = 8
+	errs := make(chan error, n)
+	for i := range n {
+		go func(idx int) {
+			errs <- a.saveApproval(store.Approval{
+				PkgBase:    fmt.Sprintf("pkg-%d", idx),
+				Commit:     strings.Repeat(fmt.Sprintf("%x", idx+1), 40),
+				Version:    "1.0-1",
+				Maintainer: "someone",
+				Date:       "2026-10-29",
+			})
+		}(i)
+	}
+	for range n {
+		if err := <-errs; err != nil {
+			t.Fatalf("concurrent saveApproval: %v", err)
+		}
+	}
+	for i := range n {
+		name := fmt.Sprintf("pkg-%d", i)
+		if _, ok := h.approval(name); !ok {
+			t.Fatalf("lost concurrent approval for %s", name)
+		}
 	}
 }

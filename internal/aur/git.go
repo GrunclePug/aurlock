@@ -13,6 +13,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/grunclepug/rig/flock"
 )
 
 // ErrNoHead reports that a repository has no HEAD commit (for example, an
@@ -46,11 +48,18 @@ func SyncIfNeeded(ctx context.Context, dir, url, wantHead string) (*Repo, string
 
 func syncMirror(ctx context.Context, dir, url, wantHead string) (*Repo, string, error) {
 	dir = filepath.Clean(dir)
-	unlock, err := acquireMirrorLock(ctx, dir+".lock")
-	if err != nil {
+	if err := ctx.Err(); err != nil {
 		return nil, "", err
 	}
-	defer unlock()
+	lockPath := dir + ".lock"
+	lock, err := flock.AcquireContext(ctx, lockPath)
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			return nil, "", fmt.Errorf("mirror lock busy (%s): %w", filepath.Base(lockPath), err)
+		}
+		return nil, "", err
+	}
+	defer lock.Close()
 
 	parent := filepath.Dir(dir)
 	tmpPrefix := filepath.Base(dir) + ".tmp-"
@@ -112,78 +121,6 @@ func syncMirror(ctx context.Context, dir, url, wantHead string) (*Repo, string, 
 	}
 	tmpDir = ""
 	return r, head, nil
-}
-
-// acquireMirrorLock takes a context-aware waiting exclusive flock on a
-// persistent sidecar file beside a bare mirror. The lock file is never unlinked
-// to avoid inode-split races across concurrent processes.
-func acquireMirrorLock(ctx context.Context, lockPath string) (func(), error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if err := os.MkdirAll(filepath.Dir(lockPath), 0o755); err != nil {
-		return nil, fmt.Errorf("create mirror lock dir: %w", err)
-	}
-	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
-	if err != nil {
-		return nil, fmt.Errorf("open mirror lock %s: %w", lockPath, err)
-	}
-	st, err := f.Stat()
-	if err != nil {
-		f.Close()
-		return nil, err
-	}
-	if !st.Mode().IsRegular() {
-		f.Close()
-		return nil, fmt.Errorf("mirror lock %s is not a regular file", lockPath)
-	}
-	fd := int(f.Fd())
-	err = flockRetry(fd, syscall.LOCK_EX|syscall.LOCK_NB)
-	if err == nil {
-		return func() {
-			_ = flockRetry(fd, syscall.LOCK_UN)
-			_ = f.Close()
-		}, nil
-	}
-	if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EAGAIN) {
-		f.Close()
-		return nil, fmt.Errorf("flock %s: %w", lockPath, err)
-	}
-
-	ticker := time.NewTicker(50 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			f.Close()
-			return nil, fmt.Errorf("mirror lock busy (%s): %w", filepath.Base(lockPath), ctx.Err())
-		case <-ticker.C:
-		}
-		if err := ctx.Err(); err != nil {
-			f.Close()
-			return nil, fmt.Errorf("mirror lock busy (%s): %w", filepath.Base(lockPath), err)
-		}
-		err = flockRetry(fd, syscall.LOCK_EX|syscall.LOCK_NB)
-		if err == nil {
-			return func() {
-				_ = flockRetry(fd, syscall.LOCK_UN)
-				_ = f.Close()
-			}, nil
-		}
-		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EAGAIN) {
-			f.Close()
-			return nil, fmt.Errorf("flock %s: %w", lockPath, err)
-		}
-	}
-}
-
-func flockRetry(fd, how int) error {
-	for {
-		err := syscall.Flock(fd, how)
-		if !errors.Is(err, syscall.EINTR) {
-			return err
-		}
-	}
 }
 
 // RemoteHead returns the commit at a remote's HEAD without fetching.

@@ -12,7 +12,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/grunclepug/aurlock/internal/aur"
@@ -21,6 +20,8 @@ import (
 	"github.com/grunclepug/aurlock/internal/prompt"
 	"github.com/grunclepug/aurlock/internal/srcinfo"
 	"github.com/grunclepug/aurlock/internal/store"
+	"github.com/grunclepug/rig/atomicfile"
+	"github.com/grunclepug/rig/flock"
 )
 
 // options control install and upgrade execution modes.
@@ -671,15 +672,30 @@ func (a *app) viewer(ctx context.Context, t *target) func() error {
 	}
 }
 
-// saveApproval writes one approval, rereading the file first so a change
-// synced in meanwhile isn't lost.
+// saveApproval writes one approval, serializing local read-modify-write edits
+// with a state-dir lock (never inside the synced approvals directory) and
+// rereading the file first so a change synced in meanwhile isn't lost.
 func (a *app) saveApproval(ap store.Approval) error {
+	lock, err := a.acquireApprovalsLock()
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
 	approvals, err := store.LoadApprovals(a.paths.approved)
 	if err != nil {
 		return err
 	}
 	approvals.Set(ap)
 	return approvals.Save()
+}
+
+func (a *app) acquireApprovalsLock() (*flock.Lock, error) {
+	lockPath := filepath.Join(filepath.Dir(a.paths.installed), "approved.lock")
+	lock, err := flock.AcquireBlocking(lockPath)
+	if err != nil {
+		return nil, fmt.Errorf("lock approvals: %w", err)
+	}
+	return lock, nil
 }
 
 func ownProvides(s *srcinfo.SRCINFO) map[string]bool {
@@ -742,18 +758,15 @@ func (a *app) readHint(base string) (commit, log string) {
 }
 
 func (a *app) writeHint(base, commit, log string) error {
-	if err := os.MkdirAll(a.paths.hints, 0o755); err != nil {
-		return err
-	}
-	return os.WriteFile(filepath.Join(a.paths.hints, base), []byte(commit+"\n"+log), 0o644)
+	return atomicfile.Write(filepath.Join(a.paths.hints, base), []byte(commit+"\n"+log), 0o600)
 }
 
 func (a *app) build(ctx context.Context, opts options, t *target) (err error) {
-	unlock, err := acquireBuildLock(a.paths.cache, t.base)
+	lock, err := acquireBuildLock(a.paths.cache, t.base)
 	if err != nil {
 		return err
 	}
-	defer unlock()
+	defer lock.Close()
 
 	info := t.snap.SRCINFO
 	version := info.Version()
@@ -885,27 +898,16 @@ func (a *app) build(ctx context.Context, opts options, t *target) (err error) {
 	return nil
 }
 
-func acquireBuildLock(cacheDir, base string) (func(), error) {
-	lockDir := filepath.Join(cacheDir, "locks")
-	if err := os.MkdirAll(lockDir, 0o700); err != nil {
-		return nil, err
-	}
-	lockPath := filepath.Join(lockDir, base+".lock")
-	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+func acquireBuildLock(cacheDir, base string) (*flock.Lock, error) {
+	lockPath := filepath.Join(cacheDir, "locks", base+".lock")
+	lock, err := flock.Acquire(lockPath)
 	if err != nil {
-		return nil, err
-	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		f.Close()
-		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+		if errors.Is(err, flock.ErrBusy) {
 			return nil, fmt.Errorf("another aurlock build of %s is already running", base)
 		}
 		return nil, fmt.Errorf("lock %s: %w", base, err)
 	}
-	return func() {
-		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
-		_ = f.Close()
-	}, nil
+	return lock, nil
 }
 
 // verifyBuiltPackages inspects every built .pkg.tar.* archive before pacman -U

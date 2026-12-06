@@ -9,12 +9,12 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"syscall"
 	"testing"
 	"time"
 
 	"github.com/grunclepug/aurlock/internal/aur"
 	"github.com/grunclepug/aurlock/internal/testaur"
+	"github.com/grunclepug/rig/flock"
 )
 
 func TestInfo(t *testing.T) {
@@ -166,15 +166,11 @@ func TestSyncConcurrentSameMirrorAndLockWaitTimeout(t *testing.T) {
 	}
 
 	// 3. Holding the sidecar lock causes a Sync with a short deadline to return busy without clobbering dir.
-	lf, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	lock, err := flock.Acquire(lockPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer lf.Close()
-	if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		t.Fatal(err)
-	}
-	defer syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
+	defer lock.Close()
 
 	tCtx, cancel := context.WithTimeout(ctx, 120*time.Millisecond)
 	defer cancel()

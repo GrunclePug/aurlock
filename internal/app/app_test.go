@@ -17,6 +17,7 @@ import (
 	"github.com/grunclepug/aurlock/internal/srcinfo"
 	"github.com/grunclepug/aurlock/internal/store"
 	"github.com/grunclepug/aurlock/internal/testaur"
+	"github.com/grunclepug/rig/teststub"
 )
 
 var now = time.Date(2026, 10, 29, 12, 0, 0, 0, time.UTC)
@@ -25,16 +26,17 @@ type harness struct {
 	t     *testing.T
 	aur   *testaur.AUR
 	home  string
+	stubs *teststub.Env
 	state string
 }
 
 func newHarness(t *testing.T) *harness {
-	h := &harness{t: t, aur: testaur.New(t), home: t.TempDir(), state: t.TempDir()}
+	stubs := testaur.Fakes(t)
+	h := &harness{t: t, aur: testaur.New(t), home: t.TempDir(), stubs: stubs, state: stubs.StateDir}
 	t.Setenv("HOME", h.home)
 	for _, k := range []string{"XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "AURLOCK_AI", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN"} {
 		t.Setenv(k, "")
 	}
-	t.Setenv("PATH", testaur.Fakes(t, h.state)+":"+os.Getenv("PATH"))
 	t.Setenv("PAGER", "cat")
 	t.Setenv("GIT_PAGER", "cat")
 	h.write("installed", "glibc 2.42-1\n")
@@ -44,14 +46,12 @@ func newHarness(t *testing.T) *harness {
 
 func (h *harness) write(name, content string) {
 	h.t.Helper()
-	if err := os.WriteFile(filepath.Join(h.state, name), []byte(content), 0o644); err != nil {
-		h.t.Fatal(err)
-	}
+	h.stubs.WriteFile(name, content)
 }
 
 func (h *harness) read(name string) string {
-	data, _ := os.ReadFile(filepath.Join(h.state, name))
-	return string(data)
+	h.t.Helper()
+	return h.stubs.ReadFile(name)
 }
 
 // run runs aurlock and returns its exit code and output.
@@ -122,9 +122,9 @@ func (h *harness) markInstalled(name, base, commit, version string) {
 // logLines returns the logged commands that start with prefix.
 func (h *harness) logLines(prefix string) []string {
 	var out []string
-	for l := range strings.Lines(h.read("log")) {
+	for _, l := range h.stubs.Calls() {
 		if strings.HasPrefix(l, prefix) {
-			out = append(out, strings.TrimSpace(l))
+			out = append(out, l)
 		}
 	}
 	return out
@@ -278,7 +278,7 @@ func TestFirstInstallDeclined(t *testing.T) {
 		t.Error("declined package approved")
 	}
 	if len(h.logLines("bwrap")) != 0 || len(h.logLines("sudo")) != 0 {
-		t.Errorf("built or installed: %s", h.read("log"))
+		t.Errorf("built or installed: %v", h.stubs.Calls())
 	}
 }
 
@@ -407,10 +407,10 @@ func TestNoconfirm(t *testing.T) {
 		t.Errorf("sudo calls: %v", got)
 	}
 	// --needed: installed at the approved commit, so nothing happens.
-	os.Remove(filepath.Join(h.state, "log"))
+	h.stubs.ResetLog()
 	code, _, stderr = h.run("", false, "--removemake", "-S", "--needed", "--noconfirm", "solidcraft-bin")
 	if code != 0 || stderr != "" || len(h.logLines("bwrap")) != 0 || len(h.logLines("sudo")) != 0 {
-		t.Errorf("needed: exit %d %q\n%s", code, stderr, h.read("log"))
+		t.Errorf("needed: exit %d %q\n%v", code, stderr, h.stubs.Calls())
 	}
 }
 
@@ -502,7 +502,7 @@ func TestNetworkGrant(t *testing.T) {
 		t.Fatalf("exit %d %q", code, stderr)
 	}
 	os.Remove(filepath.Join(h.state, "build-fails"))
-	os.Remove(filepath.Join(h.state, "log"))
+	h.stubs.ResetLog()
 
 	// [c] gets the failed build's output with the package.
 	code, stdout, stderr := h.run("c\nfoo\n", true, "install", "foo")
@@ -725,7 +725,11 @@ func TestInterruptAtPrompt(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	go func() {
 		// Ctrl-C while the prompt waits for an answer.
-		for !strings.Contains(h.read("log"), "pacman -T") {
+		for {
+			data, _ := os.ReadFile(h.stubs.LogPath)
+			if strings.Contains(string(data), "pacman -T") {
+				break
+			}
 			time.Sleep(10 * time.Millisecond)
 		}
 		time.Sleep(100 * time.Millisecond)
