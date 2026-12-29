@@ -139,7 +139,12 @@ func (a *AUR) Commit(base, author string, files map[string]string) string {
 // record invocations in LogPath; pacman's database lives in StateDir/installed
 // ("name version" lines) and StateDir/repo (one name per line). Build failures
 // are simulated by StateDir/fetch-fails or StateDir/build-fails, whose content
-// becomes the output.
+// becomes the output; a build copies its PKGBUILD to StateDir/built. pacman
+// -U fails if StateDir/install-fails exists, and refuses to replace the
+// packages in StateDir/conflicts unless it may ask, which it does on stdin.
+// StateDir/explicit names packages that aren't dependencies (explicit-in-build
+// takes its place during a build), and -Q fails if
+// StateDir/query-fails exists. claude answers with StateDir/claude-answer, or else that all is well.
 func Fakes(t testing.TB) *teststub.Env {
 	t.Helper()
 	stubs := teststub.New(t)
@@ -169,11 +174,18 @@ remove() {
 }
 case "$op" in
 -Q)
+	[ -f "$s/query-fails" ] && { echo "error: could not open database" >&2; exit 1; }
 	cat "$s/installed" ;;
 -Qm)
 	rc=1
 	while read -r n v; do
 		grep -qx "$n" "$s/repo" || { echo "$n $v"; rc=0; }
+	done < "$s/installed"
+	exit $rc ;;
+-Qd)
+	rc=1
+	while read -r n v; do
+		grep -qx "$n" "$s/explicit" 2>/dev/null || { echo "$n $v"; rc=0; }
 	done < "$s/installed"
 	exit $rc ;;
 -T)
@@ -191,6 +203,19 @@ case "$op" in
 		case "$a" in -*) ;; *) n=${a%%[<>=]*}; remove "$n"; echo "$n 1.0-1" >> "$s/installed" ;; esac
 	done ;;
 -U)
+	[ -f "$s/install-fails" ] && { cat "$s/install-fails" >&2; exit 1; }
+	if [ -f "$s/conflicts" ]; then
+		c=$(cat "$s/conflicts")
+		case " $* " in *" --noconfirm "*)
+			echo "error: failed to prepare transaction (conflicting dependencies)" >&2
+			echo ":: new and $c are in conflict" >&2
+			exit 1 ;;
+		esac
+		printf ':: new and %s are in conflict. Remove %s? [y/N] ' "$c" "$c"
+		read -r answer
+		[ "$answer" = y ] || { echo "error: unresolvable package conflicts detected" >&2; exit 1; }
+		remove "$c"
+	fi
 	for a; do
 		case "$a" in -*) continue ;; esac
 		f=$(basename "$a" | sed 's/\.pkg\.tar.*//')
@@ -227,6 +252,8 @@ esac
 [ -f "$s/build-fails" ] && { cat "$s/build-fails" >&2; exit 4; }
 cd "$work" || exit 1
 [ -f PKGBUILD ] || { echo "no PKGBUILD in $work" >&2; exit 1; }
+cp PKGBUILD "$s/built"
+[ -f "$s/explicit-in-build" ] && cp "$s/explicit-in-build" "$s/explicit"
 base=$(awk -F' = ' '/^pkgbase = /{print $2; exit}' .SRCINFO)
 v=$(awk -F' = ' '/^\tpkgver = /{v=$2} /^\tpkgrel = /{r=$2} /^\tepoch = /{e=$2} END{if (e+0 > 0) print e ":" v "-" r; else print v "-" r}' .SRCINFO)
 base_inst=$(awk '/^pkgname = /{exit} /^\tinstall =/{sub(/^\tinstall =[ \t]*/, ""); print; exit}' .SRCINFO)
@@ -270,7 +297,15 @@ s=$FAKE_STATE
 printf '%s\n' "$@" > "$s/claude-args"
 pwd > "$s/claude-dir"
 cat > "$s/claude-prompt"
-echo "Malicious likelihood: low"
-echo "Recommendation: approve"
+echo asked >> "$s/claude-calls"
+[ -f "$s/claude-answer" ] && exec cat "$s/claude-answer"
+n=$(sed -n 's/.* with \([0-9]*\) entries in flags\.$/\1/p' "$s/claude-prompt" | tail -n 1)
+flags=
+i=1
+while [ "$i" -le "$n" ]; do
+	flags="$flags${flags:+, }{\"id\": $i, \"verdict\": \"benign\", \"why\": \"reason $i\"}"
+	i=$((i + 1))
+done
+echo "{\"flags\": [$flags], \"concerns\": [], \"unchecked\": [], \"addresses_reviewer\": false, \"risk\": \"low\", \"recommendation\": \"approve\"}"
 `,
 }

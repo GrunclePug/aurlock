@@ -240,3 +240,68 @@ func TestRunGitWrapsCanceledContext(t *testing.T) {
 		t.Fatalf("RemoteHead(canceled) = %v, want errors.Is(context.Canceled)", err)
 	}
 }
+
+func runGit(t *testing.T, args ...string) {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-c", "user.name=a", "-c", "user.email=a@example.org"}, args...)...)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git %q: %v\n%s", args, err, out)
+	}
+}
+
+func TestPastLines(t *testing.T) {
+	ctx := context.Background()
+	fake := testaur.New(t)
+	const by = "A <a@example.org>"
+	fake.Commit("foo", by, map[string]string{".SRCINFO": "a\n\tsource = one\n", "other": "no\n"})
+	fake.Commit("foo", by, map[string]string{".SRCINFO": ""})
+	c3 := fake.Commit("foo", by, map[string]string{".SRCINFO": "a\n\tsource = +two"})
+	fake.Commit("foo", by, map[string]string{".SRCINFO": "a\n\tsource = three\n"})
+	repo, head, err := aur.Sync(ctx, filepath.Join(t.TempDir(), "foo.git"), aur.RepoURL(fake.URL, "foo"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rev, want := range map[string][]string{
+		c3:   {"\tsource = +two", "\tsource = one"},
+		head: {"\tsource = +two", "\tsource = one", "\tsource = three"},
+	} {
+		got, err := repo.PastLines(ctx, rev, ".SRCINFO")
+		if err != nil {
+			t.Fatal(err)
+		}
+		got = slices.DeleteFunc(got, func(l string) bool { return !strings.HasPrefix(l, "\t") })
+		slices.Sort(got)
+		if !slices.Equal(got, want) {
+			t.Errorf("%s: %q, want %q", rev[:7], got, want)
+		}
+	}
+	// Side branches count too, whatever the merge kept of them.
+	dir := filepath.Join(t.TempDir(), "merged")
+	for _, args := range [][]string{
+		{"clone", "-q", repo.Dir, dir},
+		{"-C", dir, "checkout", "-q", "-b", "side"},
+		{"-C", dir, "commit", "-q", "--allow-empty", "-m", "x"},
+		{"-C", dir, "rm", "-q", ".SRCINFO"},
+		{"-C", dir, "commit", "-q", "-m", "x"},
+	} {
+		runGit(t, args...)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".SRCINFO"), []byte("\tsource = side\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{
+		{"-C", dir, "add", ".SRCINFO"},
+		{"-C", dir, "commit", "-q", "-m", "x"},
+		{"-C", dir, "checkout", "-q", "master"},
+		{"-C", dir, "merge", "-q", "--no-ff", "-s", "ours", "-m", "x", "side"},
+	} {
+		runGit(t, args...)
+	}
+	merged := &aur.Repo{Dir: filepath.Join(dir, ".git")}
+	if got, err := merged.PastLines(ctx, "HEAD", ".SRCINFO"); err != nil || !slices.Contains(got, "\tsource = side") {
+		t.Errorf("merged: %q %v", got, err)
+	}
+	if _, err := repo.PastLines(ctx, strings.Repeat("0", 40), ".SRCINFO"); err == nil {
+		t.Error("no error for an unknown commit")
+	}
+}

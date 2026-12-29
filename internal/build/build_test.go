@@ -334,3 +334,39 @@ func TestResetEmptiesKeyring(t *testing.T) {
 		t.Errorf("keyring dir after Reset: %v %v", entries, err)
 	}
 }
+
+// Go's module cache is read-only, directories included.
+func TestRemoveAll(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "work")
+	outside := filepath.Join(t.TempDir(), "outside")
+	for _, d := range []string{filepath.Join(dir, "a", "b", "c"), outside} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(d, "file"), []byte("x"), 0o444); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(outside, filepath.Join(dir, "a", "link")); err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range []string{filepath.Join(dir, "a", "b", "c"), filepath.Join(dir, "a", "b"), outside} {
+		if err := os.Chmod(d, 0o555); err != nil {
+			t.Fatal(err)
+		}
+	}
+	defer os.Chmod(outside, 0o755)
+	if err := RemoveAll(dir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("still there: %v", err)
+	}
+	// A link is removed, not followed.
+	if fi, err := os.Stat(outside); err != nil || fi.Mode().Perm() != 0o555 {
+		t.Errorf("outside: %v %v", fi, err)
+	}
+	if err := RemoveAll(dir); err != nil {
+		t.Errorf("nothing there: %v", err)
+	}
+}

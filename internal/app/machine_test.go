@@ -137,7 +137,7 @@ func TestMachineOutdatedDiffAdviseApproveAndUpgrade(t *testing.T) {
 	if err := json.Unmarshal([]byte(out), &advRep); err != nil {
 		t.Fatalf("unmarshal advise JSON: %v", err)
 	}
-	if advRep.Advice != "Recommendation: skip" || !strings.Contains(advRep.Command, "Recommendation: skip") {
+	if !strings.HasPrefix(advRep.Advice, "Recommendation: skip\n") || !strings.Contains(advRep.Advice, "doesn't count as an OK") || !strings.Contains(advRep.Command, "Recommendation: skip") {
 		t.Fatalf("unexpected advise report: %+v", advRep)
 	}
 

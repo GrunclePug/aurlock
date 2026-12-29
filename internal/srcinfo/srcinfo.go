@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/url"
+	"slices"
 	"strings"
 )
 
@@ -233,6 +234,60 @@ func (src Source) File() string {
 		u = strings.TrimSuffix(u, ".git")
 	}
 	return u
+}
+
+// AllSources lists the source entries of every architecture, unparsed.
+func (s *SRCINFO) AllSources() []string {
+	var out []string
+	for k, vals := range s.Base {
+		if IsSourceKey(k) {
+			out = append(out, vals...)
+		}
+	}
+	return out
+}
+
+// IsSourceKey reports whether a .SRCINFO key is a source array: "source" or
+// "source_<arch>".
+func IsSourceKey(key string) bool {
+	return key == "source" || strings.HasPrefix(key, "source_")
+}
+
+// Stored returns the name makepkg stores a source entry under in SRCDEST,
+// and whether makepkg downloads it by itself. It doesn't for local files and
+// for schemes such as manual:// or file://, which packages use for files the
+// user has to download by hand. Unlike File, it follows makepkg's
+// get_filename to the letter: a URL's query is part of the name.
+func Stored(entry string) (name string, fetched bool) {
+	name, rest, renamed := strings.Cut(entry, "::")
+	if !renamed {
+		rest = entry
+	}
+	scheme, _, ok := strings.Cut(rest, "://")
+	vcs, _, _ := strings.Cut(scheme, "+")
+	switch {
+	case !ok:
+	case slices.Contains([]string{"http", "https", "ftp", "rsync", "scp"}, scheme):
+		fetched = true
+	case slices.Contains([]string{"git", "hg", "svn", "bzr", "fossil"}, vcs):
+		fetched = true
+		if !renamed {
+			rest, _, _ = strings.Cut(rest, "#")
+			rest, _, _ = strings.Cut(rest, "?")
+			rest = strings.TrimSuffix(rest, "/")
+		}
+	}
+	if renamed {
+		return name, fetched
+	}
+	name = rest[strings.LastIndex(rest, "/")+1:]
+	if ok && vcs == "git" {
+		name, _, _ = strings.Cut(name, ".git")
+	}
+	if ok && vcs == "fossil" {
+		name += ".fossil"
+	}
+	return name, fetched
 }
 
 // Host returns the lowercase host of a remote source, or "".

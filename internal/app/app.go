@@ -57,6 +57,7 @@ commands:
   approve <base> <sha> record an approval for the fetched AUR HEAD commit
   list                 approvals, and what's installed here
   forget <pkg>...      drop approvals (doesn't uninstall)
+  clean                delete what the cache holds and nothing needs, after asking
   --version            print the version
 
 Run "aurlock <command> --help" for command flags and details.
@@ -82,6 +83,7 @@ type paths struct {
 	local     string // packages built locally, not from the AUR
 	installed string
 	hints     string // packages whose offline build looked like a network failure
+	refused   string // commits whose second opinion was not an OK
 	cache     string
 }
 
@@ -105,6 +107,7 @@ func newPaths(getenv func(string) string) (paths, error) {
 		local:     filepath.Join(config, "local"),
 		installed: filepath.Join(state, "installed"),
 		hints:     filepath.Join(state, "needs-network"),
+		refused:   filepath.Join(state, "refused"),
 		cache:     cache,
 	}, nil
 }
@@ -220,6 +223,8 @@ func (a *app) dispatch(ctx context.Context, args []string) int {
 		return a.listCmd(ctx, args[1:])
 	case "forget":
 		return a.forgetCmd(args[1:])
+	case "clean":
+		return a.cleanCmd(ctx, args[1:])
 	}
 	if strings.HasPrefix(args[0], "-") {
 		return a.pacmanStyle(ctx, args)

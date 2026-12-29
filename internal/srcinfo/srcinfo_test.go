@@ -134,3 +134,42 @@ func TestHost(t *testing.T) {
 		}
 	}
 }
+
+// The names are the ones makepkg's get_filename gives.
+func TestStored(t *testing.T) {
+	for _, tt := range []struct {
+		entry, name string
+		fetched     bool
+	}{
+		{"https://example.org/foo-1.0.tar.gz", "foo-1.0.tar.gz", true},
+		{"foo.tar.gz::https://example.org/v1.0?x=1", "foo.tar.gz", true},
+		{"https://example.org/get?file=foo.zip", "get?file=foo.zip", true},
+		{"https://example.org/foo.zip#frag", "foo.zip#frag", true},
+		{"ftp://example.org/foo.zip", "foo.zip", true},
+		{"scp://example.org/foo.zip", "foo.zip", true},
+		{"git+https://example.org/foo.git", "foo", true},
+		{"git+https://example.org/foo.git#tag=v1?signed", "foo", true},
+		{"git+https://example.org/foo/#commit=abc", "foo", true},
+		{"git://example.org/foo", "foo", true},
+		{"bar::git+https://example.org/foo.git#branch=x", "bar", true},
+		{"hg+https://example.org/foo", "foo", true},
+		{"svn+https://example.org/foo/trunk", "trunk", true},
+		{"fossil+https://example.org/foo", "foo.fossil", true},
+		{"foo.patch", "foo.patch", false},
+		{"manual://Linux_Engine_5.7.1.zip", "Linux_Engine_5.7.1.zip", false},
+		{"file:///home/x/foo.zip", "foo.zip", false},
+		{"local://foo.zip", "foo.zip", false},
+		{"foo.zip::manual://bar.zip", "foo.zip", false},
+		{"HTTPS://example.org/foo.zip", "foo.zip", false},
+	} {
+		if name, fetched := Stored(tt.entry); name != tt.name || fetched != tt.fetched {
+			t.Errorf("Stored(%q) = %q, %v, want %q, %v", tt.entry, name, fetched, tt.name, tt.fetched)
+		}
+	}
+	info := &SRCINFO{Base: map[string][]string{"source": {"a"}, "source_x86_64": {"b"}, "sourcehut": {"c"}, "noextract": {"d"}}}
+	got := info.AllSources()
+	slices.Sort(got)
+	if !slices.Equal(got, []string{"a", "b"}) {
+		t.Errorf("AllSources = %q", got)
+	}
+}

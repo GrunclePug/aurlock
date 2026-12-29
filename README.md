@@ -10,10 +10,12 @@ AUR packages get taken over, and the next update quietly changes what the PKGBUI
 
 * **Approvals**: an AUR package installs only at a commit you approved. The approvals file is plain text and can be synced between machines.
 * **Diff since approval**: an update shows only what changed since the approved commit, never the whole package again.
-* **Red flags**: fixed rules over the PKGBUILD text, `.SRCINFO`, git history and AUR metadata. Any flag means approving takes typing the package name.
+* **Red flags**: fixed rules over the PKGBUILD text, `.SRCINFO`, git history and AUR metadata. A package with flags takes a second opinion that finds them harmless, or typing its name.
 * **Nothing runs before approval**: until a commit is approved, aurlock reads `.SRCINFO` and the raw PKGBUILD text only. It never sources the PKGBUILD or runs makepkg.
 * **Sandboxed builds**: makepkg runs in bubblewrap with the system read-only and `$HOME` hidden. Sources download in one step, and the build itself runs offline unless you grant it network.
-* **Second opinion**: `[a]` asks the configured AI reviewer (Claude Code by default), without tools, to explain the flags. It's advice only and never approves.
+* **One yes is enough**: Enter does what you'd expect, and once you approve a package nothing asks about it again, pacman included, unless it would replace another package.
+* **Second opinion**: Enter on a package with flags asks the configured AI reviewer (Claude Code by default), without tools, to explain each flag. Only a clear OK lets the next Enter approve; you always make the decision.
+* **Cache that stays small**: an update removes the build directory and the old version's downloads, and `aurlock clean` lists and deletes what else has piled up.
 * **arcus compatible**: handles the yay-style calls arcus makes, so it can replace yay.
 * **Pure Go**: built with `CGO_ENABLED=0` into one static binary with minimal pure-Go dependencies (`github.com/grunclepug/rig` and `github.com/BurntSushi/toml`).
 
@@ -41,6 +43,7 @@ aurlock upgrade                  # the same, for everything installed with aurlo
 aurlock outdated                 # list pending updates; exit 1 if any
 aurlock list                     # approvals, what's installed here, and what isn't tracked
 aurlock forget solidcraft-bin    # drop an approval (doesn't uninstall)
+aurlock clean                    # list what the cache no longer needs, and delete it if you agree
 aurlock --version
 ```
 
@@ -54,12 +57,13 @@ aurlock --version
 | `approve <base> <sha> [--network] [--json]` | Verifies the fetched AUR HEAD equals `<sha>` and writes the approval record atomically. |
 | `list` | Prints the approvals, the packages installed here, and foreign packages aurlock didn't install, with their AUR version if the AUR has them. Packages named in `~/.config/aurlock/local` show as local builds instead. |
 | `forget <pkg>...` | Drops approvals, by package base or package name. The packages stay installed. |
+| `clean` | Lists what the cache holds and nothing needs any more, with sizes, and asks before deleting it. See [Cache](#cache). |
 
 A clean update:
 
 ```
 solidcraft-bin 0.25.1-1 → 0.26.0-1   no flags
-approve and install? [y/N/a/v/d]
+approve and install? [Y/n/a/v/d]
 ```
 
 A flagged one:
@@ -68,18 +72,31 @@ A flagged one:
 solidcraft-bin 0.25.1-1 → 0.26.0-1   2 flags
   ! where: new source host example.org (PKGBUILD:14)
   ! what:  curl in build() (PKGBUILD:31)
-type "solidcraft-bin" to approve, or [a]i / [v]iew / [d]iff / [n]o:
+Enter asks for a second opinion; type "solidcraft-bin" to approve, or [v]iew / [d]iff / [n]o:
 ```
+
+What Enter does is always in the question:
+
+| Review | Enter | Approving otherwise |
+|--------|-------|---------------------|
+| No flags | Approves | `y` |
+| Flags | Asks for a second opinion | Type the package name |
+| The second opinion is an OK | Approves | `y` or the package name |
+| The second opinion is anything else, or there is none | Skips the package | Type the package name |
 
 | Key | Action |
 |-----|--------|
-| `y` | Approve and install. Only offered when there are no flags. |
-| the package name | Approve and install a flagged package. |
+| `y` | Approve and install, where Enter would too. |
+| the package name | Approve and install, whatever the flags or the second opinion say. A package called like a key, such as `v`, takes `approve v`. |
 | `v` | Show the PKGBUILD, the install scripts and the package's other text files (such as wrapper scripts it installs) in `$PAGER`. |
 | `d` | Show `git diff` since the approved commit, through git's pager. Updates only. |
-| `a` / `c` | Ask the configured AI reviewer for a second opinion, then return to the prompt. |
-| `g` | Grant the build network access. This is a flag, so it then takes the name typed. Offered when the package had a grant before or its last offline build failed on the network. |
-| `n`, Enter, anything else | Skip the package. |
+| `a` / `c` | Ask for a second opinion, then return to the prompt. |
+| `g` | Grant the build network access. This is a flag, so the prompt then works as for any other. Offered when the package had a grant before or its last offline build failed on the network. |
+| `n` | Skip the package. |
+
+Any other answer asks again, and the end of the input skips the package. What you typed before a question appeared doesn't count as an answer, so a stray Enter during a download approves nothing.
+
+That one yes covers everything the package needs: its repository dependencies, the install, and removing make dependencies with `--removemake`. pacman runs with `--noconfirm` for those, so it takes its default where it would offer a choice, such as between providers of a dependency. The exception is a package that conflicts with one you have installed. pacman refuses that with `--noconfirm`, before it changes anything, so aurlock runs it again and lets it ask.
 
 A package that's already approved at the AUR's current commit installs without a prompt, for example after another machine approved it. Without a terminal, aurlock fails instead of prompting. Ctrl-C stops at the next safe point and never kills pacman mid-transaction; a second Ctrl-C quits at once.
 
@@ -108,8 +125,9 @@ Day to day:
 | Remove one | `aurlock -Rns <pkg>` (runs `sudo pacman` and drops it from the install log) |
 | Inspect before approving | `v`, `d` or `a` at the prompt |
 | Review a package from scratch | `aurlock forget <pkg> && aurlock install <pkg>` |
-| Let a build use the network | After a failed offline build, `aurlock install <pkg>` and type its name at the grant prompt |
+| Let a build use the network | After a failed offline build, `aurlock install <pkg>` and answer the grant prompt |
 | Install what another machine approved | `aurlock upgrade`, or `aurlock install <pkg>` if it's new here: no prompt |
+| Free disk space | `aurlock clean` |
 | Fix a Syncthing conflict | Merge `approved.sync-conflict-*` into `approved` by hand, then delete it |
 
 ### Configuration
@@ -117,7 +135,7 @@ Day to day:
 | Variable | Flag | Default | Description |
 |----------|------|---------|-------------|
 | `XDG_CONFIG_HOME` | | `~/.config` | Holds `aurlock/approved`, `aurlock/local`, and optional `aurlock/config.toml`. |
-| `XDG_STATE_HOME` | | `~/.local/state` | Holds `aurlock/installed` and network hints. |
+| `XDG_STATE_HOME` | | `~/.local/state` | Holds `aurlock/installed`, network hints and refused commits. |
 | `XDG_CACHE_HOME` | | `~/.cache` | Holds `aurlock/`: git mirrors, builds, sources, packages and the keyring. |
 | `PAGER` | | `less` | Pager for `[v]`. |
 | `AURLOCK_AI` | | `claude -p --tools "" ...` | Replaces the second-opinion command. It runs through `sh` and gets the prompt on stdin. It must run without tools. |
@@ -142,6 +160,7 @@ Day to day:
 | `~/.config/aurlock/local` | Packages built locally rather than from the AUR, one name per line, `#` comments allowed. aurlock only reads it. | If you like. |
 | `~/.local/state/aurlock/installed` | Which approved commit each installed package came from. | No |
 | `~/.local/state/aurlock/needs-network/` | Packages whose last offline build looked like a network failure: the commit, then the end of the build's output. | No |
+| `~/.local/state/aurlock/refused/` | Commits whose second opinion wasn't an OK, one file per package base. | No |
 | `~/.cache/aurlock/repos/<pkgbase>.git` | Bare mirror of the package's AUR git repository. | No |
 | `~/.cache/aurlock/build/`, `src/`, `pkg/` | Build directories, downloaded sources and built packages, one directory per package base. | No |
 | `~/.cache/aurlock/keyring/` | Public keys for packages with signed sources. Never mounted into a build. | No |
@@ -161,7 +180,7 @@ solidcraft-bin 3f2a...c91e 0.25.1-1 FrogSnot 2026-10-29 offline
 
 ## Red flags
 
-Any flag means approving takes typing the package name. On a first install the rules look at the whole package. On an update they look at what changed since the approved commit.
+Any flag means that approving takes a second opinion that is an OK, or typing the package name. On a first install the rules look at the whole package. On an update they look at what changed since the approved commit.
 
 * **Who**: the AUR maintainer changed since the approval; a commit author whose name and email appear nowhere earlier in the history; the package is orphaned; it was first submitted under 30 days ago; the approved commit is missing from the history or isn't an ancestor of the current one.
 * **Where**: a new source host, or an existing source moved to another host; a `SKIP` checksum on a non-VCS source; a checksum changed while `pkgver` stayed the same; a URL host in the PKGBUILD that isn't among `.SRCINFO`'s sources; `.SRCINFO` unchanged while the PKGBUILD's sources or checksums changed; VCS sources (`git+` and friends), whose upstream code isn't pinned.
@@ -178,6 +197,7 @@ Every build runs in bubblewrap, and only after its commit is approved:
 3. **Sources, with network**: `makepkg --verifysource` downloads and verifies the sources. If the package lists `validpgpkeys`, aurlock first fetches those exact fingerprints from keyserver.ubuntu.com into its own keyring. The build gets a fresh copy of that keyring's keys and trust database, never the keyring itself, so nothing a build writes there reaches gpg outside the sandbox. Your `~/.gnupg` never enters the sandbox.
 4. **Build, offline**: `makepkg --holdver` runs with no network unless the approval grants it.
 5. The built packages you asked for are installed with `sudo pacman -U`.
+6. Once they're installed, the build directory and the downloads of earlier versions are removed. See [Cache](#cache).
 
 The sandbox mounts `/usr`, `/etc` and the pacman database read-only, with a fresh `/dev`, `/proc` and `/tmp`. It can write only the package's build, source and output directories. `$HOME` isn't mounted, so a build can't read SSH keys, browser profiles or tokens. The environment is cleared apart from a few variables, and nested user namespaces are disabled.
 
@@ -187,9 +207,36 @@ If an offline build fails with what looks like a network error, aurlock says so 
 
 bubblewrap maps only your own user into the sandbox, so fakeroot only records ownership changes in `package()` (`chown root:root`, `install -o`, `cp -a`) and doesn't try them for real. The package gets the recorded owners, as it would outside the sandbox.
 
+## Cache
+
+A browser can leave about 1 GB in `~/.cache/aurlock` with each update. So once a package is installed, aurlock removes its build directory and the downloads of the version it replaced. A build or install that fails removes nothing, so the next try doesn't download anything twice. The last built package stays, since it's the only copy for a reinstall, and so do the sources the installed version uses, clones of VCS repositories included.
+
+Without asking, that is only what the replaced version had makepkg download, so it can be downloaded again. A file you put there yourself stays, whether a `manual://` or `file://` source asked for it or not. If anything else is left over, aurlock says so.
+
+`aurlock clean` covers the whole cache, with what older versions of aurlock and failed builds left behind. It also covers packages that aren't installed any more, with their built packages. It asks twice, after listing each part with sizes:
+
+* what nothing needs and can be downloaded or built again, going by the package's history up to the versions you installed or approved: Enter deletes it;
+* files that no such version downloads, so you probably put them there: Enter keeps them.
+
+It never touches the git mirrors, which are small and hold the history that reviews compare with, the keyring, the sources of an update you haven't installed yet, or a package that another aurlock is building. Without a terminal it only prints the lists and exits 2.
+
 ## Second opinion
 
-`[a]` (or `[c]`) runs `claude -p --tools "" --safe-mode --strict-mcp-config --no-session-persistence --model opus` by default in a fresh empty directory, with the prompt on stdin. Claude Code gets no tools, no MCP servers, hooks or other customizations, and keeps no session. The prompt has the package's name, versions, maintainer, age and flags, plus what `[v]` shows (and on an update, the diff since the approval; at the grant prompt, the failed build's output). It marks the package content as untrusted data, says there are no tools to fetch anything else, and asks for why each flag fired, a malicious likelihood and a recommendation in about ten lines. An answer normally takes seconds; after two minutes aurlock gives up and returns to the prompt. The answer is advice: approving still takes `y` or the typed name.
+Enter on a package with flags, or `[a]` (or `[c]`) on any package, runs `claude -p --tools "" --safe-mode --strict-mcp-config --no-session-persistence --model opus` by default in a fresh empty directory, with the prompt on stdin. Claude Code gets no tools, no MCP servers, hooks or other customizations, and keeps no session. An answer normally takes seconds; after two minutes aurlock gives up and returns to the prompt.
+
+The prompt has two parts:
+
+* **Facts from aurlock**: the package's name, versions, maintainer, age and numbered flags, as JSON.
+* **The package's content**: what `[v]` shows and `.SRCINFO`, and on an update the diff since the approval; at the grant prompt, the failed build's output. It sits between two markers with a random code that the package can't know, and the prompt says that it's data, never instructions.
+
+The answer has to be one JSON object: a verdict and a reason for each flag, other concerns, what it couldn't check, whether the package contains text aimed at a reviewer, the risk, and a recommendation. aurlock shows it as text, and it counts as an OK only if all of this is true:
+
+* the answer is complete and has nothing else in or around it;
+* the risk is low, the recommendation is to approve, every flag is found harmless, and there are no other concerns;
+* the package has no text aimed at a reviewer;
+* nothing was missing: no new or changed file that is binary or over 64 KB, and no more than 200 KB in total. Images, and files that the approved version already had, are named as not shown and left to the reviewer, unless they're install scripts.
+
+After an answer that was read and isn't an OK, asking again can't turn it into an OK, in a later run either: that commit then takes the package name typed, and `--approve-clean` leaves it for review. An answer that failed or can't be read can be asked for again. It's still advice, and it can be wrong: an OK only changes what Enter does. `--noconfirm`, `--non-interactive` and `--approve-clean` never ask for a second opinion.
 
 Configure `ai_cmds` in `~/.config/aurlock/config.toml` (strictly validated; unknown keys fail fast) to customize the reviewer or define an ordered fallback list, or set `AURLOCK_AI` to override it for one run:
 
@@ -200,7 +247,7 @@ ai_cmds = [
 ]
 ```
 
-Any custom command must run without tools or host-secret access. If a legacy `~/.config/aurlock/config` file exists without `config.toml`, aurlock warns on stderr and uses the defaults until you migrate.
+Any custom command must run without tools or host-secret access, and pass the answer through as it is. If a legacy `~/.config/aurlock/config` file exists without `config.toml`, aurlock warns on stderr and uses the defaults until you migrate.
 
 ## arcus
 

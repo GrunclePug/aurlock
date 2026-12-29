@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"maps"
 	"os"
 	"os/exec"
@@ -235,11 +236,27 @@ func (t *tailBuffer) bytes() []byte {
 	return bytes.Clone(t.buf)
 }
 
+// RemoveAll is os.RemoveAll for what a build left behind, which can include
+// read-only directories, such as Go's module cache.
+func RemoveAll(path string) error {
+	err := os.RemoveAll(path)
+	if !errors.Is(err, fs.ErrPermission) {
+		return err
+	}
+	filepath.WalkDir(path, func(p string, d fs.DirEntry, err error) error {
+		if err == nil && d.IsDir() {
+			os.Chmod(p, 0o700) // called before WalkDir reads the directory
+		}
+		return nil
+	})
+	return os.RemoveAll(path)
+}
+
 // Reset empties the work and package directories and creates every
 // directory of dirs.
 func Reset(d Dirs) error {
 	for _, dir := range []string{d.Work, d.PkgDest} {
-		if err := os.RemoveAll(dir); err != nil {
+		if err := RemoveAll(dir); err != nil {
 			return err
 		}
 	}

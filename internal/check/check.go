@@ -1,6 +1,7 @@
 // Package check computes aurlock's red flags: fixed rules over a package's
 // .SRCINFO, raw PKGBUILD text, repository files, git history and AUR
-// metadata. Any flag means approving takes typing the package name.
+// metadata. Any flag means approving takes a second opinion that is an OK,
+// or typing the package name.
 package check
 
 import (

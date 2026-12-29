@@ -284,6 +284,22 @@ func (r *Repo) Authors(ctx context.Context, rev string) ([]string, error) {
 	return authors, nil
 }
 
+// PastLines lists every line that any commit up to rev added to a file, or
+// changed it to.
+func (r *Repo) PastLines(ctx context.Context, rev, path string) ([]string, error) {
+	out, err := r.git(ctx, "-c", "log.showRoot=true", "log", "--format=", "-p", "-m", "--full-history", "--text", "-U0", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", rev, "--", path)
+	if err != nil {
+		return nil, err
+	}
+	var lines []string
+	for line := range strings.Lines(string(out)) {
+		if text, ok := strings.CutPrefix(strings.TrimRight(line, "\n"), "+"); ok {
+			lines = append(lines, text)
+		}
+	}
+	return lines, nil
+}
+
 // Line is one line of a file, numbered from 1.
 type Line struct {
 	Num  int

@@ -1,7 +1,6 @@
 package app
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -674,14 +673,14 @@ func (a *app) diffCmd(ctx context.Context, args []string) int {
 				break
 			}
 			if data, ok := t.snap.Files[f]; ok {
-				if len(data) > maxShown || bytes.IndexByte(data, 0) >= 0 {
+				if notText(data) {
 					truncated = true
 					break
 				}
 			}
 			if ev.input.Old != nil {
 				if data, ok := ev.input.Old.Files[f]; ok {
-					if len(data) > maxShown || bytes.IndexByte(data, 0) >= 0 {
+					if notText(data) {
 						truncated = true
 						break
 					}
@@ -763,11 +762,11 @@ func (a *app) adviseCmd(ctx context.Context, args []string) int {
 	if err != nil {
 		return a.fail(err)
 	}
-	advice, cmdUsed, err := prompt.AdviseWithFallback(ctx, a.Getenv("AURLOCK_AI"), a.cfg.AICmds, prompt.AIPrompt(aiIn, a.Now()))
+	op, cmdUsed, err := prompt.SecondOpinion(ctx, a.Getenv("AURLOCK_AI"), a.cfg.AICmds, aiIn, a.Now())
 	if err != nil {
 		return a.fail(err)
 	}
-	advice = strings.TrimSpace(advice)
+	advice := op.Text
 	if !jsonOut {
 		fmt.Fprintln(a.Stdout, advice)
 		return exitOK

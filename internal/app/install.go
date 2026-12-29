@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/http"
 	"os"
 	"os/exec"
 	"path"
@@ -321,6 +322,10 @@ func (a *app) evaluateTarget(ctx context.Context, t *target, approvals *store.Ap
 			}
 		}
 	}
+	if clean && a.refusal(t.base) == t.head {
+		clean = false
+		reason = "an earlier second opinion on this commit was not an OK"
+	}
 	if clean || len(flags) > 0 {
 		reason = ""
 	}
@@ -385,27 +390,22 @@ func (a *app) review(ctx context.Context, opts options, t *target, upgrade bool)
 		fmt.Fprintf(out, ":: %s %s is approved\n", t.base, version)
 		if !ap.Online && hint == t.head && a.TTY && !opts.noconfirm && !opts.nonInteractive {
 			text := grantText(t.snap, hintLog)
-			view := func() error { return prompt.Page(a.Getenv("PAGER"), text, a.Stdout, a.Stderr) }
-			ai := prompt.AIInput{
-				PkgName: t.label(), PkgBase: t.base, NewVersion: version, Maintainer: t.rpc.Maintainer,
-				Flags: []check.Flag{check.NetworkFlag()}, Content: text, Grant: true,
-			}
-			if t.rpc.FirstSubmitted > 0 {
-				ai.FirstSubmitted = time.Unix(t.rpc.FirstSubmitted, 0)
-			}
-			advise := func() (string, error) {
-				ans, _, err := prompt.AdviseWithFallback(ctx, a.Getenv("AURLOCK_AI"), a.cfg.AICmds, prompt.AIPrompt(ai, a.Now()))
-				return ans, err
-			}
-			grant, err := prompt.AskGrant(ctx, a.in, a.Stdout, t.base, version, view, advise)
+			ai := a.aiInput(t, nil)
+			ai.Content, ai.Grant = text+"\n"+srcinfoText(t.snap), true
+			d, err := prompt.Ask(ctx, a.in, a.Stdout, prompt.Review{
+				PkgBase: t.base, NewVersion: version, Grant: true, Refused: a.refusal(t.base) == refusalMark(t, true),
+				View:    func() error { return prompt.Page(a.Getenv("PAGER"), text, a.Stdout, a.Stderr) },
+				Opinion: a.opinion(ctx, t, ai),
+			})
 			if err != nil {
 				return false, nil, err
 			}
-			if grant {
+			if d.Approve {
 				ap.Online = true
 				if err := a.saveApproval(ap); err != nil {
 					return false, nil, err
 				}
+				os.Remove(filepath.Join(a.paths.refused, t.base))
 				t.online = true
 			}
 		}
@@ -478,10 +478,8 @@ func (a *app) review(ctx context.Context, opts options, t *target, upgrade bool)
 			return cmd.Run()
 		}
 	}
-	r.AI = func() (string, error) {
-		ans, _, err := prompt.AdviseWithFallback(ctx, a.Getenv("AURLOCK_AI"), a.cfg.AICmds, prompt.AIPrompt(ai, a.Now()))
-		return ans, err
-	}
+	r.Opinion = a.opinion(ctx, t, ai)
+	r.Refused = a.refusal(t.base) == refusalMark(t, false)
 
 	d, err := prompt.Ask(ctx, a.in, a.Stdout, r)
 	if err != nil || !d.Approve {
@@ -498,28 +496,72 @@ func (a *app) review(ctx context.Context, opts options, t *target, upgrade bool)
 	if err != nil {
 		return false, nil, err
 	}
+	os.Remove(filepath.Join(a.paths.refused, t.base))
 	t.online = d.Online
 	return true, nil, nil
 }
 
-func (a *app) buildAIInput(ctx context.Context, t *target, ev evalResult) (prompt.AIInput, error) {
-	version := t.snap.SRCINFO.Version()
-	ai := prompt.AIInput{
-		PkgName: t.label(), PkgBase: t.base, NewVersion: version,
-		Maintainer: t.rpc.Maintainer, Flags: ev.flags,
+// refusal is what the last no of a second opinion on a base was about: a
+// refusalMark, or "" if there was none since an approval.
+func (a *app) refusal(base string) string {
+	data, _ := os.ReadFile(filepath.Join(a.paths.refused, base))
+	return strings.TrimSpace(string(data))
+}
+
+// opinion asks for second opinions on a package. The flags can grow while
+// the prompt is open, by a network grant. A no is remembered for the commit,
+// so that asking again, in another run or at another prompt, can't overturn
+// it.
+func (a *app) opinion(ctx context.Context, t *target, ai prompt.AIInput) func([]check.Flag) (prompt.Opinion, error) {
+	mark := refusalMark(t, ai.Grant)
+	return func(flags []check.Flag) (prompt.Opinion, error) {
+		ai.Flags = flags
+		op, _, err := prompt.SecondOpinion(ctx, a.Getenv("AURLOCK_AI"), a.cfg.AICmds, ai, a.Now())
+		switch {
+		case err != nil:
+		case op.Read && !op.OK:
+			if err := atomicfile.Write(filepath.Join(a.paths.refused, t.base), []byte(mark+"\n"), 0o600); err != nil {
+				a.warnf("%v", err)
+			}
+		case op.OK && a.refusal(t.base) == mark:
+			op.OK = false
+			op.Text += "\nThis doesn't count as an OK: an earlier one on this commit was not."
+		}
+		return op, err
 	}
+}
+
+// refusalMark is what refusal returns after a no to a review of t, or to
+// its network grant.
+func refusalMark(t *target, grant bool) string {
+	if grant {
+		return t.head + " network"
+	}
+	return t.head
+}
+
+// aiInput is what a second opinion on any question about a target gets. old
+// is the approved snapshot, nil if there is none to compare with.
+func (a *app) aiInput(t *target, old *check.Snapshot) prompt.AIInput {
+	ai := prompt.AIInput{PkgName: t.label(), PkgBase: t.base, NewVersion: t.snap.SRCINFO.Version(), Maintainer: t.rpc.Maintainer}
+	ai.Unseen, ai.NotShown = unseen(t.snap, old)
 	if t.rpc.FirstSubmitted > 0 {
 		ai.FirstSubmitted = time.Unix(t.rpc.FirstSubmitted, 0)
 	}
+	return ai
+}
+
+func (a *app) buildAIInput(ctx context.Context, t *target, ev evalResult) (prompt.AIInput, error) {
+	ai := a.aiInput(t, ev.input.Old)
+	ai.Flags = ev.flags
+	ai.Content = reviewText(t.snap) + "\n" + srcinfoText(t.snap)
 	if ev.update {
 		ai.OldVersion, ai.OldMaintainer = ev.ap.Version, ev.ap.Maintainer
 		diff, err := t.repo.DiffText(ctx, ev.ap.Commit, t.head)
 		if err != nil {
 			return prompt.AIInput{}, err
 		}
-		ai.Content = "The diff since the approved commit:\n\n" + diff + "\nThe package's files at the new commit:\n\n" + reviewText(t.snap)
-	} else {
-		ai.Content = reviewText(t.snap)
+		ai.Content = "The diff since the approved commit:\n\n" + diff + "\nThe package's files at the new commit:\n\n" + ai.Content
 	}
 	return ai, nil
 }
@@ -623,6 +665,52 @@ func snapshot(ctx context.Context, repo *aur.Repo, commit string) (*check.Snapsh
 // maxShown is the largest file reviewText shows in full.
 const maxShown = 64 << 10
 
+// notText reports whether reviewText only names a file.
+func notText(data []byte) bool {
+	return len(data) > maxShown || bytes.IndexByte(data, 0) >= 0
+}
+
+// unseen lists the files reviewText only names. An opinion that didn't see
+// one of files is never an OK. known is left to the reviewer: what is the
+// same in the approved snapshot old (nil on a first install), and images by
+// both name and content, unless the file is run as an install script.
+func unseen(s, old *check.Snapshot) (files, known []string) {
+	var scripts []string
+	for _, f := range s.SRCINFO.Install() {
+		scripts = append(scripts, path.Clean(f))
+	}
+	for _, f := range slices.Sorted(maps.Keys(s.Files)) {
+		data, mode := s.Files[f], s.Modes[f]
+		if !notText(data) {
+			continue
+		}
+		same := false
+		if old != nil {
+			was, ok := old.Files[f]
+			same = ok && bytes.Equal(was, data) && old.Modes[f] == mode
+		}
+		image := mode != "100755" && slices.Contains(imageExts, path.Ext(f)) && strings.HasPrefix(http.DetectContentType(data), "image/")
+		if (same || image) && !slices.Contains(scripts, f) {
+			known = append(known, f)
+		} else {
+			files = append(files, f)
+		}
+	}
+	return files, known
+}
+
+var imageExts = []string{".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico"}
+
+// srcinfoText is the .SRCINFO for the second opinion. reviewText leaves it
+// out, but aurlock takes the dependencies from it.
+func srcinfoText(s *check.Snapshot) string {
+	data := s.Files[".SRCINFO"]
+	if notText(data) {
+		return "==> .SRCINFO <==\n(binary or too large to show)\n"
+	}
+	return "==> .SRCINFO <==\n" + string(data)
+}
+
 // reviewText is what a review reads, for the pager and the second opinion.
 func reviewText(s *check.Snapshot) string {
 	text, _ := reviewTextInfo(s)
@@ -642,7 +730,7 @@ func reviewTextInfo(s *check.Snapshot) (string, bool) {
 	var b strings.Builder
 	omitted := false
 	if si, ok := s.Files[".SRCINFO"]; ok {
-		if len(si) > maxShown || bytes.IndexByte(si, 0) >= 0 {
+		if notText(si) {
 			omitted = true
 		}
 	}
@@ -654,7 +742,7 @@ func reviewTextInfo(s *check.Snapshot) (string, bool) {
 		if b.Len() > 0 {
 			b.WriteString("\n")
 		}
-		if len(data) > maxShown || bytes.IndexByte(data, 0) >= 0 {
+		if notText(data) {
 			omitted = true
 			fmt.Fprintf(&b, "==> %s <==\n(%d bytes, binary or too large to show)\n", f, len(data))
 			continue
@@ -667,7 +755,7 @@ func reviewTextInfo(s *check.Snapshot) (string, bool) {
 	return b.String(), omitted
 }
 
-// grantText is what the grant prompt's [v] and [c] show: the failed
+// grantText is what the grant prompt's [v] and [a] show: the failed
 // build's last output, then the package.
 func grantText(s *check.Snapshot, log string) string {
 	if log == "" {
@@ -897,14 +985,19 @@ func (a *app) build(ctx context.Context, opts options, t *target) (err error) {
 	if err != nil {
 		return err
 	}
+	var before []string // the commits this replaces
 	today := a.Now().Format(time.DateOnly)
 	for _, n := range t.names {
+		if in, ok := log.Get(n); ok && in.PkgBase == t.base && in.Commit != t.head {
+			before = append(before, in.Commit)
+		}
 		log.Set(store.Installed{PkgName: n, PkgBase: t.base, Commit: t.head, Version: version, Date: today})
 	}
 	if err := log.Save(); err != nil {
 		return err
 	}
 	os.Remove(filepath.Join(a.paths.hints, t.base))
+	a.cleanUp(ctx, opts, t, dirs, before)
 	return nil
 }
 

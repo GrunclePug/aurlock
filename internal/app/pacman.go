@@ -9,8 +9,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
+	"time"
 )
 
 func pacmanInstalled(ctx context.Context) (map[string]string, error) {
@@ -26,8 +28,9 @@ func pacmanForeign(ctx context.Context) (map[string]string, error) {
 func pacmanQuery(ctx context.Context, op string) (map[string]string, error) {
 	out, err := exec.CommandContext(ctx, "pacman", op).Output()
 	var exit *exec.ExitError
-	// A filter that matches nothing exits 1 without output.
-	if err != nil && !(errors.As(err, &exit) && exit.ExitCode() == 1 && len(out) == 0) {
+	// A filter that matches nothing exits 1 without output. -Q has no
+	// filter, so there it's an error, not an empty system.
+	if err != nil && !(op != "-Q" && errors.As(err, &exit) && exit.ExitCode() == 1 && len(out) == 0) {
 		return nil, fmt.Errorf("pacman %s: %w", op, err)
 	}
 	have := map[string]string{}
@@ -85,6 +88,47 @@ func (a *app) sudoPacmanOut(ctx context.Context, opts options, args ...string) e
 		return fmt.Errorf("sudo pacman %s: %w", strings.Join(args, " "), err)
 	}
 	return nil
+}
+
+// pacmanApproved runs a pacman operation that belongs to a package the owner
+// approved, so pacman doesn't ask for confirmation again. The exception is an
+// operation that has to remove an installed package that conflicts: with
+// --noconfirm pacman refuses that before it changes anything, and then it
+// runs again and asks.
+func (a *app) pacmanApproved(ctx context.Context, opts options, op, targets []string) error {
+	args := func(extra ...string) []string {
+		return slices.Concat(op, extra, []string{"--"}, targets)
+	}
+	if !a.TTY || opts.noconfirm || opts.nonInteractive || opts.jsonOut {
+		return a.sudoPacmanOut(ctx, opts, args("--noconfirm")...)
+	}
+	conflict, err := a.sudoPacmanConflict(ctx, args("--noconfirm"))
+	if !conflict {
+		return err
+	}
+	fmt.Fprintln(a.Stdout, ":: this replaces an installed package, so pacman asks:")
+	return a.sudoPacman(ctx, args()...)
+}
+
+// sudoPacmanConflict is sudoPacman that also reports whether pacman refused
+// because of conflicting packages.
+func (a *app) sudoPacmanConflict(ctx context.Context, args []string) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	var stderr bytes.Buffer
+	cmd := exec.Command("sudo", append([]string{"pacman"}, args...)...)
+	// pacman's exit code doesn't tell why it failed, and its messages are
+	// translated.
+	cmd.Env = append(os.Environ(), "LC_ALL=C.UTF-8")
+	cmd.Stdin, cmd.Stdout = a.Stdin, a.Stdout
+	cmd.Stderr = io.MultiWriter(a.Stderr, &stderr)
+	// Don't wait for what a hook left running with stderr open.
+	cmd.WaitDelay = 5 * time.Second
+	if err := cmd.Run(); err != nil && !errors.Is(err, exec.ErrWaitDelay) {
+		return strings.Contains(stderr.String(), "(conflicting dependencies)"), fmt.Errorf("sudo pacman %s: %w", strings.Join(args, " "), err)
+	}
+	return false, nil
 }
 
 func isAllowedTendBin(p string) bool {
@@ -168,29 +212,27 @@ func (a *app) installRepoDeps(ctx context.Context, opts options, deps []string) 
 	if opts.tendHelper {
 		return a.runTendExecSystem(ctx, opts, "pacman-deps", deps)
 	}
-	args := []string{"-S", "--needed", "--asdeps"}
-	if opts.noconfirm || opts.nonInteractive {
-		args = append(args, "--noconfirm")
-	}
-	args = append(args, "--")
-	args = append(args, deps...)
-	return a.sudoPacmanOut(ctx, opts, args...)
+	return a.pacmanApproved(ctx, opts, []string{"-S", "--needed", "--asdeps"}, deps)
 }
 
+// removeMakeDeps removes the packages a build added. They're all of what the
+// build added, so there's no -s: that would also take older packages nothing
+// needs any more, which the owner wasn't asked about.
 func (a *app) removeMakeDeps(ctx context.Context, opts options, pkgs []string) error {
+	// Something the owner installed meanwhile, such as while sudo waited for
+	// the password or during the build, isn't a dependency.
+	deps, err := pacmanQuery(ctx, "-Qd")
+	if err != nil {
+		return err
+	}
+	pkgs = slices.DeleteFunc(pkgs, func(p string) bool { _, ok := deps[p]; return !ok })
 	if len(pkgs) == 0 {
 		return nil
 	}
 	if opts.tendHelper {
 		return a.runTendExecSystem(ctx, opts, "pacman-remove", pkgs)
 	}
-	args := []string{"-Rns"}
-	if opts.noconfirm || opts.nonInteractive {
-		args = append(args, "--noconfirm")
-	}
-	args = append(args, "--")
-	args = append(args, pkgs...)
-	return a.sudoPacmanOut(ctx, opts, args...)
+	return a.sudoPacmanOut(ctx, opts, slices.Concat([]string{"-Rn", "--noconfirm", "--"}, pkgs)...)
 }
 
 func (a *app) installBuiltAUR(ctx context.Context, opts options, pkgbase string, files []string) error {
@@ -208,13 +250,7 @@ func (a *app) installBuiltAUR(ctx context.Context, opts options, pkgbase string,
 		}
 		return a.runTendExecSystem(ctx, opts, "pacman-install-aur", rels)
 	}
-	args := []string{"-U"}
-	if opts.noconfirm || opts.nonInteractive {
-		args = append(args, "--noconfirm")
-	}
-	args = append(args, "--")
-	args = append(args, files...)
-	return a.sudoPacmanOut(ctx, opts, args...)
+	return a.pacmanApproved(ctx, opts, []string{"-U"}, files)
 }
 
 func depName(dep string) string {
