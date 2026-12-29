@@ -161,6 +161,15 @@ func Fakes(t testing.TB) *teststub.Env {
 
 var loggedScripts = map[string]string{
 	"sudo": `while [ "$1" = "-n" ] || [ "$1" = "--" ]; do shift; done
+if [ -f "$FAKE_STATE/sudo-says" ]; then
+	cat "$FAKE_STATE/sudo-says" >&2
+	if [ -p /proc/self/fd/2 ]; then kind="a pipe"; else kind="a file"; fi
+	for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+		[ -f "$FAKE_STATE/sudo-seen" ] && { kind="$kind, seen while it ran"; break; }
+		sleep 0.1
+	done
+	echo "$kind" > "$FAKE_STATE/sudo-stderr"
+fi
 exec "$@"
 `,
 	"pacman": `s=$FAKE_STATE

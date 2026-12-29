@@ -143,9 +143,14 @@ func TestMachineOutdatedDiffAdviseApproveAndUpgrade(t *testing.T) {
 
 	// 4. upgrade --json --non-interactive --approve-clean --tend-helper:
 	//    auto-approves & installs cleanpkg via tend exec-system, skips flagpkg into needs_approval!
+	h.write("sudo-says", "warning: from pacman\n")
+	h.write("sudo-seen", "")
 	code, out, stderr = runWithTend("upgrade", "--json", "--non-interactive", "--approve-clean", "--tend-helper")
 	if code != 0 {
 		t.Fatalf("upgrade --approve-clean: exit %d stderr=%s", code, stderr)
+	}
+	if got := h.read("sudo-stderr"); !strings.HasPrefix(got, "a file") || !strings.Contains(stderr, "warning: from pacman\n") {
+		t.Errorf("root's stderr was %q, shown:\n%s", got, stderr)
 	}
 	var upRep upgradeJSONReport
 	if err := json.Unmarshal([]byte(out), &upRep); err != nil {

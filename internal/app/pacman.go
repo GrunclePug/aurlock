@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,6 +14,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/grunclepug/rig/tty"
 )
 
 func pacmanInstalled(ctx context.Context) (map[string]string, error) {
@@ -116,19 +119,57 @@ func (a *app) sudoPacmanConflict(ctx context.Context, args []string) (bool, erro
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	var stderr bytes.Buffer
 	cmd := exec.Command("sudo", append([]string{"pacman"}, args...)...)
 	// pacman's exit code doesn't tell why it failed, and its messages are
 	// translated.
 	cmd.Env = append(os.Environ(), "LC_ALL=C.UTF-8")
 	cmd.Stdin, cmd.Stdout = a.Stdin, a.Stdout
-	cmd.Stderr = io.MultiWriter(a.Stderr, &stderr)
-	// Don't wait for what a hook left running with stderr open.
-	cmd.WaitDelay = 5 * time.Second
-	if err := cmd.Run(); err != nil && !errors.Is(err, exec.ErrWaitDelay) {
-		return strings.Contains(stderr.String(), "(conflicting dependencies)"), fmt.Errorf("sudo pacman %s: %w", strings.Join(args, " "), err)
+	stderr, err := a.runShowingErrors(cmd)
+	if err != nil {
+		return strings.Contains(stderr, "(conflicting dependencies)"), fmt.Errorf("sudo pacman %s: %w", strings.Join(args, " "), err)
 	}
 	return false, nil
+}
+
+// runShowingErrors runs a command that installs or removes packages, shows what
+// it writes to stderr and returns that. The command writes to a file, not to a
+// pipe. A pipe breaks when the terminal closes or a second Ctrl-C ends aurlock,
+// and the next message would then kill pacman in the middle of a transaction.
+func (a *app) runShowingErrors(cmd *exec.Cmd) (string, error) {
+	if err := os.MkdirAll(a.paths.cache, 0o755); err != nil {
+		return "", err
+	}
+	stderr, err := os.CreateTemp(a.paths.cache, "stderr-")
+	if err != nil {
+		return "", fmt.Errorf("a file for its errors: %w", err)
+	}
+	defer stderr.Close()
+	if err := os.Remove(stderr.Name()); err != nil {
+		return "", err
+	}
+	cmd.Stderr = stderr
+	if err := cmd.Start(); err != nil {
+		return "", err
+	}
+	exited := make(chan error, 1)
+	go func() { exited <- cmd.Wait() }()
+	terminal, _ := a.Stderr.(*os.File)
+	onTerminal := terminal != nil && tty.IsTerminal(terminal)
+	var seen bytes.Buffer
+	for running := true; running; {
+		select {
+		case err = <-exited:
+			running = false
+		case <-time.After(100 * time.Millisecond):
+		}
+		news, _ := io.ReadAll(io.NewSectionReader(stderr, int64(seen.Len()), math.MaxInt64))
+		seen.Write(news)
+		if onTerminal { // sudo may have turned off that a line break goes back to the left
+			news = bytes.ReplaceAll(news, []byte("\n"), []byte("\r\n"))
+		}
+		_, _ = a.Stderr.Write(news)
+	}
+	return seen.String(), err
 }
 
 func isAllowedTendBin(p string) bool {
@@ -191,11 +232,9 @@ func (a *app) runTendExecSystem(ctx context.Context, opts options, op string, op
 	argv = append(argv, operands...)
 	cmd := exec.Command("sudo", argv...)
 	cmd.Stdin = nil
-	var errBuf bytes.Buffer
 	cmd.Stdout = a.msgOut(opts)
-	cmd.Stderr = io.MultiWriter(a.Stderr, &errBuf)
-	if err := cmd.Run(); err != nil {
-		for line := range strings.Lines(errBuf.String()) {
+	if stderr, err := a.runShowingErrors(cmd); err != nil {
+		for line := range strings.Lines(stderr) {
 			if msg := strings.TrimSpace(line); msg != "" {
 				return fmt.Errorf("tend exec-system %s: %s (%w)", op, msg, err)
 			}

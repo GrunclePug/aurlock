@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -1165,6 +1166,34 @@ func TestConflictAsks(t *testing.T) {
 	h.write("install-fails", "error: failed to commit transaction (conflicting files)\n")
 	if code, _, _ := h.run("\n", true, "install", "foo"); code != 1 || len(h.logLines("sudo")) != 1 {
 		t.Errorf("exit %d, %v", code, h.logLines("sudo"))
+	}
+}
+
+// pacman's errors show up while it runs, and it can't die from a broken pipe if
+// aurlock ends before it does.
+func TestPacmanErrorsDoNotGoThroughAPipe(t *testing.T) {
+	h := newHarness(t)
+	h.publish("foo", "1.0-1", old)
+	h.write("sudo-says", "warning: from pacman\n")
+	var stderr bytes.Buffer
+	code := Run(t.Context(), Env{
+		Args: []string{"install", "foo"}, Stdin: strings.NewReader("\n"), Stdout: io.Discard, TTY: true, Getenv: os.Getenv,
+		AURURL: h.aur.URL, Now: func() time.Time { return now }, Version: "test",
+		Stderr: writerFunc(func(p []byte) (int, error) {
+			if bytes.Contains(p, []byte("from pacman")) {
+				h.write("sudo-seen", "")
+			}
+			return stderr.Write(p)
+		}),
+	})
+	if code != 0 {
+		t.Fatalf("exit %d\n%s", code, stderr.String())
+	}
+	if got := h.read("sudo-stderr"); got != "a file, seen while it ran\n" {
+		t.Errorf("pacman's stderr was %q", got)
+	}
+	if n := strings.Count(stderr.String(), "warning: from pacman\n"); n != 1 {
+		t.Errorf("shown %d times\n%s", n, stderr.String())
 	}
 }
 
